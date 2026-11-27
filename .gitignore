@@ -1,0 +1,22 @@
+# 构建产物
+/target
+poc/target
+poc/*/target
+*.prev.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# 运行期生成（冒烟输出、调试日志、截图）
+smoke*.txt
+*.out.txt
+debug.log
+.screenshots/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

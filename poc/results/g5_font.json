@@ -1,0 +1,16 @@
+{
+  "background_system_scan_ms": 99.23410000000001,
+  "embedded_5000_measure_ms": 59.867,
+  "embedded_first_text_ms": 0.4709,
+  "embedded_font": "Noto Sans SC",
+  "embedded_font_bytes": 8482020,
+  "embedded_init_ms": 6.2362,
+  "embedded_ready_ms": 6.767600000000001,
+  "mem_mb": 26.5859375,
+  "old_path_first_text_ms": 131.4683,
+  "saved_ms": 124.7007,
+  "system_faces": 390,
+  "system_first_text_ms": 32.234199999999994,
+  "system_ready_ms": 104.12589999999999,
+  "ui_ticks_while_loading": 23
+}

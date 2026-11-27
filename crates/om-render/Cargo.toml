@@ -1,0 +1,16 @@
+[package]
+name = "om-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-core = { path = "../om-core" }
+om-layout = { path = "../om-layout" }
+om-text = { path = "../om-text" }
+bytemuck.workspace = true
+cosmic-text.workspace = true
+image.workspace = true
+pollster.workspace = true
+serde.workspace = true
+wgpu.workspace = true

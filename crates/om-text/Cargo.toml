@@ -1,0 +1,10 @@
+[package]
+name = "om-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-layout = { path = "../om-layout" }
+cosmic-text.workspace = true
+fontdb.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "om-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-core = { path = "../om-core" }
+om-layout = { path = "../om-layout" }
+om-text = { path = "../om-text" }
+ttf-parser.workspace = true

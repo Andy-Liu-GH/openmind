@@ -1,0 +1,13 @@
+[package]
+name = "g3-layers"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+poc-common = { path = "../common" }
+wgpu = "30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+egui = "0.37"
+egui-wgpu = "0.37"
+serde_json = "1"
