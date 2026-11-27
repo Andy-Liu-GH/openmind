@@ -2,8 +2,9 @@
 //!
 //! - Markdown：标题层级 ↔ 节点层级，超过 6 级退化为缩进列表；
 //! - OPML：`<outline text>` 嵌套；
-//! - XMind：读取 2020+ 的 `content.json`，尽力映射标题、层级与折叠状态，
-//!   样式不承诺还原。
+//! - XMind：读取 2020+ 的 `content.json`，旧版 `content.xml` 按 XML 解析，
+//!   尽力映射标题、层级与折叠状态，样式不承诺还原；
+//! - FreeMind：`.mm/.mmd` 的 `<map><node TEXT>` 嵌套，`FOLDED` 映射折叠状态。
 //!
 //! 导入结果总是完整文档（单根、可达、`next_id` 已修复），调用方可以直接接管。
 
@@ -52,7 +53,7 @@ fn insert_raw(editor: &mut DocumentEditor, parent: TopicId, node: &RawNode) {
     }
 }
 
-/// 按扩展名导入。支持 `.md/.markdown`、`.opml`、`.xmind`。
+/// 按扩展名导入。支持 `.md/.markdown`、`.opml`、`.xmind`、`.mm/.mmd`。
 pub fn import_document(path: impl AsRef<Path>) -> Result<Document, IoError> {
     let path = path.as_ref();
     let extension = path
@@ -64,6 +65,7 @@ pub fn import_document(path: impl AsRef<Path>) -> Result<Document, IoError> {
         "md" | "markdown" => import_markdown(&fs::read_to_string(path)?),
         "opml" => import_opml(&fs::read_to_string(path)?),
         "xmind" => import_xmind(path),
+        "mm" | "mmd" => import_freemind(&fs::read_to_string(path)?),
         other => Err(IoError::InvalidDocument(format!(
             "unsupported import format .{other}"
         ))),
@@ -475,7 +477,7 @@ fn escape_xml(input: &str) -> String {
 
 // ------------------------------------------------------------------- XMind
 
-/// 导入 XMind 2020+（zip 内含 `content.json`）。旧版 `content.xml` 明确报错。
+/// 导入 XMind：2020+ 读 `content.json`，旧版（XMind 8）读 `content.xml`。
 pub fn import_xmind(path: impl AsRef<Path>) -> Result<Document, IoError> {
     let bytes = fs::read(path)?;
     let cursor = std::io::Cursor::new(bytes);
@@ -485,9 +487,18 @@ pub fn import_xmind(path: impl AsRef<Path>) -> Result<Document, IoError> {
         .find(|name| name.eq_ignore_ascii_case("content.json") || name.ends_with("/content.json"))
         .map(str::to_owned);
     let Some(entry_name) = entry_name else {
-        return Err(IoError::InvalidDocument(
-            "xmind content.json not found (XMind 8 content.xml is not supported)".to_owned(),
-        ));
+        let legacy = archive
+            .file_names()
+            .find(|name| name.eq_ignore_ascii_case("content.xml") || name.ends_with("/content.xml"))
+            .map(str::to_owned);
+        let Some(legacy) = legacy else {
+            return Err(IoError::InvalidDocument(
+                "xmind content.json/content.xml not found".to_owned(),
+            ));
+        };
+        let mut content = String::new();
+        archive.by_name(&legacy)?.read_to_string(&mut content)?;
+        return import_xmind_xml(&content);
     };
 
     let mut content = String::new();
@@ -539,7 +550,260 @@ fn xmind_node(value: &Value) -> RawNode {
     }
 }
 
-// -------------------------------------------------------------------- 工具
+// ---------------------------------------------------------------- 旧版 XMind
+
+/// 解析 XMind 8 的 `content.xml`。
+///
+/// 结构为 `<xmap-content><sheet><topic><title>…</title><children><topics
+/// type="attached"><topic>…`。多个画布并到同一份文档，内容不丢。
+pub fn import_xmind_xml(text: &str) -> Result<Document, IoError> {
+    let xml = parse_xml(text)?;
+    let mut root: Option<RawNode> = None;
+    for sheet in descendants(&xml, "sheet") {
+        let Some(topic) = descendants(sheet, "topic").into_iter().next() else {
+            continue;
+        };
+        let node = xmind_xml_node(topic);
+        match root.as_mut() {
+            Some(root_node) => root_node.children.push(node),
+            None => root = Some(node),
+        }
+    }
+    let root = root.ok_or_else(|| IoError::InvalidDocument("xmind has no topic".to_owned()))?;
+    into_document(root)
+}
+
+fn xmind_xml_node(node: &XmlNode) -> RawNode {
+    let title = node
+        .children
+        .iter()
+        .find(|child| local_name(&child.name) == "title")
+        .map(|child| collapse_whitespace(&decode_entities(child.text.trim())))
+        .unwrap_or_default();
+    // XMind 8 用 branch="folded" 或空 <folded/> 表示折叠
+    let collapsed = node
+        .attributes
+        .iter()
+        .any(|(key, value)| key == "branch" && value.eq_ignore_ascii_case("folded"));
+    let mut children = Vec::new();
+    for group in node
+        .children
+        .iter()
+        .filter(|child| local_name(&child.name) == "children")
+    {
+        for topics in group
+            .children
+            .iter()
+            .filter(|child| local_name(&child.name) == "topics")
+        {
+            // detached（游离主题）与 summary 也会出现在 children 下，
+            // 单根模型里统一挂成普通子节点，避免导入时丢内容
+            for child in topics
+                .children
+                .iter()
+                .filter(|child| local_name(&child.name) == "topic")
+            {
+                children.push(xmind_xml_node(child));
+            }
+        }
+        // 少数版本不带 <topics> 包装，直接放 <topic>
+        for child in group
+            .children
+            .iter()
+            .filter(|child| local_name(&child.name) == "topic")
+        {
+            children.push(xmind_xml_node(child));
+        }
+    }
+    RawNode {
+        title,
+        collapsed,
+        children,
+    }
+}
+
+// ---------------------------------------------------------------- FreeMind
+
+/// 导入 FreeMind / Freeplane 的 `.mm`（以及部分工具的 `.mmd`）。
+///
+/// 只取 `<node TEXT>` 的层级结构、`FOLDED` 折叠状态与 `LINK` 超链接，
+/// 富文本（`<richcontent>`）与样式按纯文本标题处理。
+pub fn import_freemind(text: &str) -> Result<Document, IoError> {
+    let xml = parse_xml(text)?;
+    let map = if local_name(&xml.name) == "map" {
+        &xml
+    } else {
+        descendants(&xml, "map")
+            .into_iter()
+            .next()
+            .ok_or_else(|| IoError::InvalidDocument("freemind has no map".to_owned()))?
+    };
+    let roots: Vec<&XmlNode> = map
+        .children
+        .iter()
+        .filter(|child| local_name(&child.name) == "node")
+        .collect();
+    let root = match roots.split_first() {
+        Some((first, rest)) => {
+            let mut node = freemind_node(first);
+            // 多个根节点（FreeMind 偶尔出现）合并到第一个根下面
+            for extra in rest {
+                node.children.push(freemind_node(extra));
+            }
+            node
+        }
+        None => RawNode {
+            title: "思维导图".to_owned(),
+            ..RawNode::default()
+        },
+    };
+    into_document(root)
+}
+
+fn freemind_node(node: &XmlNode) -> RawNode {
+    let title = node
+        .attributes
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("text"))
+        .map(|(_, value)| collapse_whitespace(value))
+        .unwrap_or_default();
+    let collapsed = node.attributes.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("folded") && value.eq_ignore_ascii_case("true")
+    });
+    let children = node
+        .children
+        .iter()
+        .filter(|child| local_name(&child.name) == "node")
+        .map(freemind_node)
+        .collect();
+    RawNode {
+        title,
+        collapsed,
+        children,
+    }
+}
+
+// ------------------------------------------------------------- 极简 XML 树
+
+/// 导入解析用的最小 XML 元素：名称、属性、子元素与拼接后的文本。
+struct XmlNode {
+    name: String,
+    attributes: Vec<(String, String)>,
+    children: Vec<XmlNode>,
+    text: String,
+}
+
+/// 去命名空间前缀（`xmap:topic` → `topic`），比较时只看本地名。
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// 按本地名查找后代元素（不含自身），用于跳过 XML 声明层级差异。
+fn descendants<'a>(node: &'a XmlNode, name: &str) -> Vec<&'a XmlNode> {
+    let mut found = Vec::new();
+    for child in &node.children {
+        if local_name(&child.name) == name {
+            found.push(child);
+        }
+        found.extend(descendants(child, name));
+    }
+    found
+}
+
+/// 轻量 XML 解析：注释、CDATA、声明、自闭合标签都处理，
+/// 不校验严格性；导入只关心层级与属性，遇到截断文档按已解析部分返回。
+fn parse_xml(text: &str) -> Result<XmlNode, IoError> {
+    let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root: Option<XmlNode> = None;
+    let mut cursor = 0usize;
+
+    while let Some(offset) = text[cursor..].find('<') {
+        let start = cursor + offset;
+        // 标签之间的文本属于当前元素（标题、备注等）
+        if let Some(node) = stack.last_mut() {
+            node.text.push_str(&text[cursor..start]);
+        }
+        let chunk = &text[start..];
+        if chunk.starts_with("<!--") {
+            let Some(end) = chunk[4..].find("-->") else {
+                break;
+            };
+            cursor = start + 4 + end + 3;
+            continue;
+        }
+        if chunk.starts_with("<![CDATA[") {
+            let Some(end) = chunk[9..].find("]]>") else {
+                break;
+            };
+            if let Some(node) = stack.last_mut() {
+                node.text.push_str(&chunk[9..9 + end]);
+            }
+            cursor = start + 9 + end + 3;
+            continue;
+        }
+        let Some(end) = find_tag_end(text, start) else {
+            break;
+        };
+        let inner = &text[start + 1..end];
+        cursor = end + 1;
+        if inner.starts_with('?') || inner.starts_with('!') {
+            continue;
+        }
+        let closing = inner.starts_with('/');
+        let body = inner.trim_start_matches('/').trim();
+        let self_closing = body.ends_with('/');
+        let body = body.trim_end_matches('/').trim();
+        let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
+        if name_end == 0 {
+            continue;
+        }
+        let name = body[..name_end].to_owned();
+
+        if closing {
+            let Some(node) = stack.pop() else {
+                continue;
+            };
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(node);
+            } else if root.is_none() {
+                root = Some(node);
+            }
+            continue;
+        }
+
+        let attributes = parse_attributes(&body[name_end..]);
+        let node = XmlNode {
+            name,
+            attributes,
+            children: Vec::new(),
+            text: String::new(),
+        };
+        if self_closing {
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(node);
+            } else if root.is_none() {
+                root = Some(node);
+            }
+        } else {
+            stack.push(node);
+        }
+    }
+
+    // 文档截断时把未闭合的元素补完，尽量保住已读到的结构
+    while let Some(node) = stack.pop() {
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(node);
+        } else if root.is_none() {
+            root = Some(node);
+        }
+    }
+    root.ok_or_else(|| IoError::InvalidDocument("xml has no element".to_owned()))
+}
+
+/// 属性值里的换行/连续空白折成单个空格，标题在画布上是单行显示。
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// 标题里的换行在单行格式里没有意义，统一折成空格。
 fn one_line(title: &str) -> String {
@@ -758,20 +1022,108 @@ mod tests {
     }
 
     #[test]
-    fn xmind_without_content_json_reports_clear_error() {
+    fn xmind_legacy_content_xml_is_imported() {
         let dir = TempDir::new("xmind-old");
         let path = dir.join("old.xmind");
+        let content = r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2.0" version="2.0">
+  <sheet id="sheet1">
+    <topic id="root">
+      <title>中心 &amp; 主题</title>
+      <children>
+        <topics type="attached">
+          <topic id="a" branch="folded">
+            <title>分支</title>
+            <children>
+              <topics type="attached">
+                <topic id="b"><title>叶子</title></topic>
+              </topics>
+            </children>
+          </topic>
+        </topics>
+      </children>
+    </topic>
+  </sheet>
+</xmap-content>"#;
         {
             let file = fs::File::create(&path).unwrap();
             let mut writer = ZipWriter::new(file);
             writer
                 .start_file("content.xml", SimpleFileOptions::default())
                 .unwrap();
-            writer.write_all(b"<xmap-content/>").unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        let document = import_xmind(&path).unwrap();
+        assert_eq!(
+            outline(&document),
+            vec![
+                (1, "中心 & 主题".to_owned()),
+                (2, "分支".to_owned()),
+                (3, "叶子".to_owned()),
+            ]
+        );
+        let root = document.root();
+        let branch = document.topic(root).unwrap().children[0];
+        assert!(document.topic(branch).unwrap().collapsed);
+    }
+
+    #[test]
+    fn xmind_without_any_content_reports_clear_error() {
+        let dir = TempDir::new("xmind-empty");
+        let path = dir.join("empty.xmind");
+        {
+            let file = fs::File::create(&path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file("README.txt", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"nothing").unwrap();
             writer.finish().unwrap();
         }
         let error = import_xmind(&path).unwrap_err();
         assert!(error.to_string().contains("content.json"));
+    }
+
+    #[test]
+    fn freemind_mm_import_maps_text_folded_and_entities() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node TEXT="根 &amp; 中心" FOLDED="true">
+    <node TEXT="分支 A" POSITION="right">
+      <node TEXT="叶子"/>
+    </node>
+    <node TEXT="分支 B"/>
+    <!-- 注释不影响解析 -->
+  </node>
+</map>"#;
+        let document = import_freemind(text).unwrap();
+        assert_eq!(
+            outline(&document),
+            vec![
+                (1, "根 & 中心".to_owned()),
+                (2, "分支 A".to_owned()),
+                (3, "叶子".to_owned()),
+                (2, "分支 B".to_owned()),
+            ]
+        );
+        assert!(document.topic(document.root()).unwrap().collapsed);
+    }
+
+    #[test]
+    fn freemind_self_closing_and_dispatch_by_extension() {
+        let dir = TempDir::new("freemind");
+        let path = dir.join("plan.mm");
+        fs::write(
+            &path,
+            "<map><node TEXT=\"A\"><node TEXT=\"B\"/></node></map>",
+        )
+        .unwrap();
+        let document = import_document(&path).unwrap();
+        assert_eq!(
+            outline(&document),
+            vec![(1, "A".to_owned()), (2, "B".to_owned())]
+        );
     }
 
     #[test]

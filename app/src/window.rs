@@ -6,9 +6,10 @@
 //! - 输入法组字串单独画成 preedit 覆盖层，不写进文档，提交时才落盘。
 
 use crate::outline::{self, OutlineAction, OutlineState};
+use crate::shortcuts::{ShortcutAction, Shortcuts};
 use crate::{icon, ElementEntry, ElementTarget, Key, MindMapApp};
 use egui::ViewportId;
-use om_core::{NodeShape, TopicId};
+use om_core::{BinaryAsset, NodeShape, TextRun, TopicId};
 use om_io::RecentList;
 use om_layout::{Layout, LayoutConfig, LayoutKind, Minimap, Rect, ViewState};
 use om_platform::single_instance::{Instance, InstanceGuard, ReadyHandle};
@@ -142,16 +143,17 @@ fn document_filters() -> Vec<FileFilter> {
     ]
 }
 
-/// 导入支持的外部格式（M07-05/07/08）。
+/// 导入支持的外部格式（M07-05/07/08，M13-06）。
 fn import_filters() -> Vec<FileFilter> {
     vec![
         FileFilter::new(
-            "可导入文件 (*.md;*.markdown;*.opml;*.xmind)",
-            "*.md;*.markdown;*.opml;*.xmind",
+            "可导入文件 (*.md;*.markdown;*.opml;*.xmind;*.mm;*.mmd)",
+            "*.md;*.markdown;*.opml;*.xmind;*.mm;*.mmd",
         ),
         FileFilter::new("Markdown (*.md;*.markdown)", "*.md;*.markdown"),
         FileFilter::new("OPML (*.opml)", "*.opml"),
         FileFilter::new("XMind (*.xmind)", "*.xmind"),
+        FileFilter::new("FreeMind (*.mm;*.mmd)", "*.mm;*.mmd"),
         FileFilter::new("所有文件 (*.*)", "*.*"),
     ]
 }
@@ -450,6 +452,15 @@ struct Shell {
     export_scope: crate::ExportScope,
     /// 当前主题序号（M04-07/09/10），对应 om_render::Theme::THEMES
     theme_index: usize,
+    /// 局部文字样式弹窗（M13-02）
+    rich_text_editor: Option<RichTextEditor>,
+    /// 公式编辑弹窗（M13-03）
+    formula_editor: Option<FormulaEditor>,
+    /// 快捷键设置面板与录制状态（M13-05）
+    shortcuts: Shortcuts,
+    shortcuts_path: PathBuf,
+    shortcuts_open: bool,
+    shortcut_recording: Option<ShortcutAction>,
 }
 
 /// 演示状态：已展开的节点顺序、当前进度、进入前的显示开关（退出时恢复）。
@@ -477,6 +488,29 @@ struct ElementEditor {
     target: ElementTarget,
     heading: String,
     text: String,
+}
+
+/// 局部文字样式弹窗：标题与选区一起编辑，应用时一次写回。
+#[derive(Clone)]
+struct RichTextEditor {
+    topic: TopicId,
+    /// 编辑中的标题；只选不改时与原文一致
+    title: String,
+    /// 打开时的区间，作为新样式的基底
+    base_runs: Vec<TextRun>,
+    /// 选区（字符下标），start == end 表示未选择、按整条标题处理
+    start: usize,
+    end: usize,
+    bold: bool,
+    /// None = 跟随主题文字色
+    color: Option<String>,
+}
+
+/// 公式弹窗：源码实时预览 Unicode 近似排版。
+#[derive(Clone)]
+struct FormulaEditor {
+    topic: TopicId,
+    source: String,
 }
 
 /// 非活动标签：文档连同自己的布局与视口一起挂起，切回来时原样恢复。
@@ -638,6 +672,12 @@ impl Shell {
             presentation: None,
             export_scope: crate::ExportScope::Whole,
             theme_index: 0,
+            rich_text_editor: None,
+            formula_editor: None,
+            shortcuts_path: config_directory().join("shortcuts.json"),
+            shortcuts: Shortcuts::load(&config_directory().join("shortcuts.json")),
+            shortcuts_open: false,
+            shortcut_recording: None,
         }
     }
 }
@@ -833,6 +873,143 @@ impl Shell {
         self.request_redraw();
     }
 
+    /// 打开局部文字样式弹窗（M13-02），当前标题与已有区间作为初值。
+    fn open_rich_text_editor(&mut self) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let topic = state.app.selected();
+        let title = state.app.selected_title();
+        let base_runs = state.app.selected_runs();
+        self.rich_text_editor = Some(RichTextEditor {
+            topic,
+            title,
+            base_runs,
+            start: 0,
+            end: 0,
+            bold: false,
+            color: None,
+        });
+        self.request_redraw();
+    }
+
+    /// 打开公式弹窗（M13-03），当前源码作为初值。
+    fn open_formula_editor(&mut self) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let topic = state.app.selected();
+        let source = state.app.selected_formula().unwrap_or_default();
+        self.formula_editor = Some(FormulaEditor { topic, source });
+        self.request_redraw();
+    }
+
+    /// 选择图片文件并作为内嵌图片挂到选中节点（M13-04）。
+    fn insert_image(&mut self) {
+        let Some(path) = dialogs::open_file("插入图片", &image_filters()) else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("读取图片失败: {error}");
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "图片".to_owned());
+        let mut asset = BinaryAsset::new(name, image_mime(&path), &bytes);
+        // 记录像素尺寸，布局才能按比例预留空间；解码失败时给一个保守尺寸兜底
+        match image::image_dimensions(&path) {
+            Ok((width, height)) => asset = asset.with_size(width, height),
+            Err(_) => asset = asset.with_size(320, 200),
+        }
+        if let Some(state) = self.state.as_mut() {
+            if let Err(error) = state.app.set_image_for_selection(Some(asset)) {
+                eprintln!("插入图片失败: {error}");
+                return;
+            }
+        }
+        self.rebuild_layout();
+        self.request_redraw();
+    }
+
+    /// 选择任意文件作为附件内嵌进文档（M13-04）。
+    fn add_attachment(&mut self) {
+        let filters = [FileFilter::new("所有文件 (*.*)", "*.*")];
+        let Some(path) = dialogs::open_file("添加附件", &filters) else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("读取附件失败: {error}");
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "附件".to_owned());
+        let asset = BinaryAsset::new(name, "application/octet-stream", &bytes);
+        if let Some(state) = self.state.as_mut() {
+            if let Err(error) = state.app.add_attachment(asset) {
+                eprintln!("添加附件失败: {error}");
+                return;
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// 把选中节点的附件逐个导出到用户选择的位置。
+    fn save_attachments(&mut self) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let attachments = state.app.selected_attachments();
+        if attachments.is_empty() {
+            return;
+        }
+        let base = documents_directory();
+        let filters = [FileFilter::new("所有文件 (*.*)", "*.*")];
+        for asset in attachments {
+            let suggested = base.join(&asset.name);
+            let Some(path) = dialogs::save_file("导出附件", &suggested, &filters) else {
+                break;
+            };
+            match asset.decode() {
+                Ok(bytes) => match std::fs::write(&path, bytes) {
+                    Ok(()) => println!("已导出附件 {}", path.display()),
+                    Err(error) => eprintln!("写入附件失败: {error}"),
+                },
+                Err(error) => eprintln!("附件解码失败: {error}"),
+            }
+        }
+    }
+
+    /// 快捷键配置写盘；失败只记日志，不打断操作。
+    fn save_shortcuts(&self) {
+        if let Err(error) = self.shortcuts.save(&self.shortcuts_path) {
+            eprintln!("保存快捷键设置失败: {error}");
+        }
+    }
+
+    /// 落实一个自定义快捷键动作。
+    fn dispatch_shortcut(&mut self, action: ShortcutAction) {
+        match action {
+            ShortcutAction::Rename => {
+                if let Some(state) = self.state.as_mut() {
+                    state.app.begin_edit();
+                }
+                self.update_ime_area();
+                self.request_redraw();
+            }
+            other => self.apply_key(shortcut_key(other)),
+        }
+    }
+
     fn request_redraw(&self) {
         if let Some(state) = self.state.as_ref() {
             state.window.request_redraw();
@@ -862,9 +1039,9 @@ impl Shell {
         else {
             return;
         };
-        let scale = state.window.scale_factor() as f32;
+        // screen_rect 已经是物理像素，winit 的 IME 锚点也用物理像素，不能再乘缩放比
         state.window.set_ime_cursor_area(
-            PhysicalPosition::new(rect.right() as f64 * scale as f64, rect.bottom() as f64),
+            PhysicalPosition::new(rect.right() as f64, rect.bottom() as f64),
             PhysicalSize::new(4, (rect.height as u32).max(8)),
         );
     }
@@ -1088,6 +1265,9 @@ impl Shell {
         let available_markers = app.available_markers();
         let available_labels = app.available_labels();
         let selected_style = app.selected_style();
+        let selected_icons = app.selected_icons();
+        let selected_image = app.selected_image();
+        let attachment_count = app.selected_attachments().len();
         let stats = app.stats();
         let mut view_actions = Vec::new();
         let mut element_editor = self.element_editor.clone();
@@ -1096,6 +1276,18 @@ impl Shell {
         let mut node_meta_editor = self.node_meta_editor.clone();
         let mut node_meta_apply = false;
         let mut node_meta_cancel = false;
+        let mut rich_text_editor = self.rich_text_editor.clone();
+        let mut rich_text_apply = false;
+        let mut rich_text_cancel = false;
+        let mut formula_editor = self.formula_editor.clone();
+        let mut formula_apply = false;
+        let mut formula_cancel = false;
+        let shortcuts_open = self.shortcuts_open;
+        let shortcuts = self.shortcuts.clone();
+        let shortcut_recording = self.shortcut_recording;
+        let mut start_shortcut_recording = None;
+        let mut shortcut_actions = Vec::new();
+        let mut shortcuts_still_open = shortcuts_open;
         let panel_frame = egui::Frame::new()
             .fill(egui::Color32::from_rgb(243, 246, 241))
             .stroke(egui::Stroke::new(
@@ -1126,6 +1318,9 @@ impl Shell {
                             branch_layout,
                             (selected_shape, &selected_style),
                             &elements,
+                            &selected_icons,
+                            selected_image.is_some(),
+                            attachment_count,
                             self.export_scope,
                         );
                     });
@@ -1167,13 +1362,20 @@ impl Shell {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ui.ctx(), |ui| {
-                        ui.label(egui::RichText::new("OpenMind 0.1.0").strong());
+                        ui.label(
+                            egui::RichText::new(format!("OpenMind {}", env!("CARGO_PKG_VERSION")))
+                                .strong(),
+                        );
                         ui.label("Rust + wgpu 桌面思维导图");
                         ui.add_space(6.0);
-                        ui.label("Tab 子节点 · Enter 同级 · 空格折叠 · 拖拽改父/调序");
+                        ui.label("Tab 子节点 · Enter 同级 · F2 重命名 · 空格折叠");
                         ui.label("Ctrl+N/O/S · Ctrl+W 关标签 · Ctrl+Tab 换标签");
-                        ui.label("Shift 框选 · 滚轮缩放 · 空白拖拽平移");
+                        ui.label("Shift 框选 · 滚轮缩放 · 空白拖拽平移 · F5 演示");
                         ui.label("双击空白插入自由主题，拖动自由主题可自由定位");
+                        ui.add_space(6.0);
+                        ui.label("许可证：MIT OR Apache-2.0");
+                        ui.label("内置字体：Noto Sans SC（SIL Open Font License 1.1）");
+                        ui.weak("插件/依赖许可详见安装目录 licenses 文件夹");
                         ui.add_space(6.0);
                         if ui.button("关闭").clicked() {
                             close_about = true;
@@ -1243,6 +1445,147 @@ impl Shell {
                             }
                         });
                     });
+            }
+            if let Some(editor) = rich_text_editor.as_mut() {
+                egui::Window::new("局部文字样式")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.label("在标题里选中一段文字；不选则应用到整条标题");
+                        let output = egui::TextEdit::singleline(&mut editor.title)
+                            .desired_width(380.0)
+                            .id_salt("rich-text-title")
+                            .show(ui);
+                        if let Some(range) = output.cursor_range {
+                            let (primary, secondary) = (range.primary.index.0, range.secondary.index.0);
+                            editor.start = primary.min(secondary);
+                            editor.end = primary.max(secondary);
+                        }
+                        let chars = editor.title.chars().count();
+                        let hint = if editor.start == editor.end {
+                            format!("未选择 · 应用时覆盖整条标题（{chars} 字）")
+                        } else {
+                            format!(
+                                "已选第 {}-{} 个字符 / 共 {chars} 字",
+                                editor.start + 1,
+                                editor.end
+                            )
+                        };
+                        ui.weak(hint);
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut editor.bold, "加粗");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("颜色：");
+                            let presets: [(&str, Option<&str>); 7] = [
+                                ("跟随主题", None),
+                                ("深灰", Some("#1a262e")),
+                                ("红", Some("#c0392b")),
+                                ("蓝", Some("#1f4e9c")),
+                                ("绿", Some("#1e7a46")),
+                                ("橙", Some("#b5651d")),
+                                ("紫", Some("#6b3fa0")),
+                            ];
+                            for (label, value) in presets {
+                                let active = editor.color.as_deref() == value;
+                                if ui.selectable_label(active, label).clicked() {
+                                    editor.color = value.map(str::to_owned);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("应用").clicked() {
+                                rich_text_apply = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                rich_text_cancel = true;
+                            }
+                        });
+                    });
+            }
+            if let Some(editor) = formula_editor.as_mut() {
+                egui::Window::new("节点公式")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.label("LaTeX 子集：\\frac{a}{b}、\\alpha、x^2、\\sum 等会转成 Unicode 近似排版");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.source)
+                                .desired_width(380.0)
+                                .hint_text("例如 \\frac{a}{b} + \\alpha^2"),
+                        );
+                        ui.add_space(6.0);
+                        let preview = om_core::formula_display(editor.source.trim());
+                        if preview.trim().is_empty() {
+                            ui.weak("预览：（空，留空保存表示移除公式）");
+                        } else {
+                            ui.label(format!("预览：{preview}"));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("应用").clicked() {
+                                formula_apply = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                formula_cancel = true;
+                            }
+                        });
+                    });
+            }
+            if shortcuts_still_open {
+                let mut open = shortcuts_still_open;
+                let mut close_clicked = false;
+                egui::Window::new("快捷键设置")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.weak("点「修改」后直接按新组合键；Esc 取消。同一按键只归属一个动作。");
+                        egui::Grid::new("shortcut-grid")
+                            .striped(true)
+                            .num_columns(3)
+                            .min_col_width(80.0)
+                            .show(ui, |ui| {
+                                for action in ShortcutAction::ALL {
+                                    ui.label(action.label());
+                                    let binding = shortcuts
+                                        .binding(action)
+                                        .unwrap_or_else(|| "（未绑定）".to_owned());
+                                    ui.label(egui::RichText::new(binding).monospace());
+                                    ui.horizontal(|ui| {
+                                        let recording = shortcut_recording == Some(action);
+                                        let label = if recording { "按下新键…" } else { "修改" };
+                                        if ui.small_button(label).clicked() {
+                                            start_shortcut_recording = Some(action);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !shortcuts.is_default(action),
+                                                egui::Button::new("恢复默认").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            shortcut_actions
+                                                .push(MenuAction::ResetShortcut(action));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("全部恢复默认").clicked() {
+                                shortcut_actions.push(MenuAction::ResetAllShortcuts);
+                            }
+                            if ui.button("关闭").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                shortcuts_still_open = open && !close_clicked;
             }
             if view_panel_open {
                 let mut panel_actions = Vec::new();
@@ -1509,6 +1852,56 @@ impl Shell {
         } else {
             self.node_meta_editor = node_meta_editor;
         }
+        if rich_text_apply {
+            if let Some(editor) = rich_text_editor.as_ref() {
+                let mut start = char_to_byte(&editor.title, editor.start);
+                let mut end = char_to_byte(&editor.title, editor.end);
+                if start == end {
+                    // 没选择就按整条标题处理，符合「全选后再调样式」的直觉
+                    start = 0;
+                    end = editor.title.len();
+                }
+                let runs = apply_run_style(
+                    &editor.base_runs,
+                    start,
+                    end,
+                    editor.bold,
+                    editor.color.clone(),
+                );
+                menu_actions.push(MenuAction::SetRichText(
+                    editor.topic,
+                    editor.title.clone(),
+                    runs,
+                ));
+            }
+            self.rich_text_editor = None;
+        } else if rich_text_cancel {
+            self.rich_text_editor = None;
+        } else {
+            self.rich_text_editor = rich_text_editor;
+        }
+        if formula_apply {
+            if let Some(editor) = formula_editor.as_ref() {
+                let source = editor.source.trim();
+                let value = if source.is_empty() {
+                    None
+                } else {
+                    Some(source.to_owned())
+                };
+                menu_actions.push(MenuAction::SetFormula(value));
+            }
+            self.formula_editor = None;
+        } else if formula_cancel {
+            self.formula_editor = None;
+        } else {
+            self.formula_editor = formula_editor;
+        }
+        if let Some(action) = start_shortcut_recording {
+            self.shortcut_recording = Some(action);
+            state.window.request_redraw();
+        }
+        self.shortcuts_open = shortcuts_still_open;
+        menu_actions.extend(shortcut_actions);
         state
             .egui_winit
             .handle_platform_output(&state.window, full_output.platform_output);
@@ -1863,6 +2256,97 @@ impl Shell {
                 }
                 MenuAction::SetTheme(index) => {
                     self.theme_index = index;
+                    self.request_redraw();
+                }
+                MenuAction::OpenRichText => self.open_rich_text_editor(),
+                MenuAction::SetRichText(id, title, runs) => {
+                    let result = self
+                        .state
+                        .as_mut()
+                        .map(|state| state.app.set_title_with_runs(id, title, runs))
+                        .transpose();
+                    match result {
+                        Ok(Some(())) => {
+                            self.rebuild_layout();
+                            self.update_ime_area();
+                            self.request_redraw();
+                        }
+                        Ok(None) => {}
+                        Err(error) => eprintln!("应用局部文字样式失败: {error}"),
+                    }
+                }
+                MenuAction::ToggleIcon(key) => {
+                    if self.state.is_some() {
+                        let mut icons = self
+                            .state
+                            .as_ref()
+                            .map(|state| state.app.selected_icons())
+                            .unwrap_or_default();
+                        if let Some(position) = icons.iter().position(|icon| icon == &key) {
+                            icons.remove(position);
+                        } else {
+                            icons.push(key);
+                        }
+                        if let Some(state) = self.state.as_mut() {
+                            if let Err(error) = state.app.set_icons_for_selection(icons) {
+                                eprintln!("设置节点图标失败: {error}");
+                            }
+                        }
+                        self.rebuild_layout();
+                        self.request_redraw();
+                    }
+                }
+                MenuAction::ClearIcons => {
+                    if let Some(state) = self.state.as_mut() {
+                        if let Err(error) = state.app.set_icons_for_selection(Vec::new()) {
+                            eprintln!("清除节点图标失败: {error}");
+                        }
+                    }
+                    self.rebuild_layout();
+                    self.request_redraw();
+                }
+                MenuAction::OpenFormula => self.open_formula_editor(),
+                MenuAction::SetFormula(source) => {
+                    if let Some(state) = self.state.as_mut() {
+                        if let Err(error) = state.app.set_formula_for_selection(source) {
+                            eprintln!("设置公式失败: {error}");
+                        }
+                    }
+                    self.rebuild_layout();
+                    self.request_redraw();
+                }
+                MenuAction::InsertImage => self.insert_image(),
+                MenuAction::RemoveImage => {
+                    if let Some(state) = self.state.as_mut() {
+                        if let Err(error) = state.app.set_image_for_selection(None) {
+                            eprintln!("移除图片失败: {error}");
+                        }
+                    }
+                    self.rebuild_layout();
+                    self.request_redraw();
+                }
+                MenuAction::AddAttachment => self.add_attachment(),
+                MenuAction::SaveAttachments => self.save_attachments(),
+                MenuAction::ClearAttachments => {
+                    if let Some(state) = self.state.as_mut() {
+                        if let Err(error) = state.app.clear_attachments() {
+                            eprintln!("清空附件失败: {error}");
+                        }
+                    }
+                    self.request_redraw();
+                }
+                MenuAction::OpenShortcuts => {
+                    self.shortcuts_open = true;
+                    self.request_redraw();
+                }
+                MenuAction::ResetShortcut(action) => {
+                    self.shortcuts.reset(action);
+                    self.save_shortcuts();
+                    self.request_redraw();
+                }
+                MenuAction::ResetAllShortcuts => {
+                    self.shortcuts.reset_all();
+                    self.save_shortcuts();
                     self.request_redraw();
                 }
                 MenuAction::RegisterAssociation => match crate::register_document_association() {
@@ -2280,10 +2764,15 @@ impl ApplicationHandler<UserEvent> for Shell {
         // 否则 Tab/Enter 会被 egui 的焦点系统吃掉。
         let mut consumed = false;
         if let Some(state) = self.state.as_mut() {
-            if !matches!(
-                &event,
-                WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-            ) {
+            // 有 egui 输入框获得焦点（弹窗里的文本框）时，键盘与 IME 交给 egui，
+            // 否则汉字和按键会同时落进节点标题
+            let egui_typing = state.egui_ctx.egui_wants_keyboard_input();
+            if egui_typing
+                || !matches!(
+                    &event,
+                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+                )
+            {
                 let response = state.egui_winit.on_window_event(&state.window, &event);
                 consumed = response.consumed;
                 if response.repaint {
@@ -2347,22 +2836,42 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::Ime(ime) => match ime {
-                Ime::Preedit(text, _cursor) => {
-                    self.preedit = text;
-                    self.request_redraw();
+            WindowEvent::Ime(ime) => {
+                if consumed {
+                    return;
                 }
-                Ime::Commit(text) => {
-                    self.preedit.clear();
-                    self.apply_text(&text);
+                match ime {
+                    Ime::Preedit(text, _cursor) => {
+                        self.preedit = text;
+                        self.request_redraw();
+                    }
+                    Ime::Commit(text) => {
+                        self.preedit.clear();
+                        self.apply_text(&text);
+                    }
+                    Ime::Enabled | Ime::Disabled => {
+                        self.preedit.clear();
+                        self.request_redraw();
+                    }
                 }
-                Ime::Enabled | Ime::Disabled => {
-                    self.preedit.clear();
-                    self.request_redraw();
-                }
-            },
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
+                if event.state != ElementState::Pressed || consumed {
+                    return;
+                }
+                // 快捷键录制：下一组按键直接写进配置，Esc 取消
+                if let Some(action) = self.shortcut_recording {
+                    if matches!(event.logical_key, WinitKey::Named(NamedKey::Escape)) {
+                        self.shortcut_recording = None;
+                        self.request_redraw();
+                        return;
+                    }
+                    if let Some(spec) = key_spec(&event, self.modifiers) {
+                        self.shortcuts.set(action, spec);
+                        self.shortcut_recording = None;
+                        self.save_shortcuts();
+                        self.request_redraw();
+                    }
                     return;
                 }
                 // 演示模式独占键盘（M09-02）：翻页与退出
@@ -2399,6 +2908,24 @@ impl ApplicationHandler<UserEvent> for Shell {
                     && self.handle_search_key(&event)
                 {
                     return;
+                }
+                // 自定义快捷键优先于默认键位；搜索面板打开时不抢字符输入
+                if !self.search_open {
+                    if let Some(spec) = key_spec(&event, self.modifiers) {
+                        if let Some(action) = self.shortcuts.action_for(&spec) {
+                            let editing = self
+                                .state
+                                .as_ref()
+                                .is_some_and(|state| state.app.is_editing());
+                            let plain = !self.modifiers.control_key() && !self.modifiers.alt_key();
+                            // 编辑标题时空格仍是正文
+                            let is_text = editing && plain && action == ShortcutAction::Collapse;
+                            if !is_text {
+                                self.dispatch_shortcut(action);
+                                return;
+                            }
+                        }
+                    }
                 }
                 // 拖拽/框选进行中按 Esc 直接放弃本次手势
                 if matches!(event.logical_key, WinitKey::Named(NamedKey::Escape))
@@ -3325,11 +3852,18 @@ impl Shell {
             &event.logical_key,
             self.modifiers.control_key(),
             self.modifiers.shift_key(),
-        );
+        )?;
+        // 用户改派过默认键位后，原键位不再触发对应动作
+        if let Some(action) = shortcut_action_for_key(key.clone()) {
+            let spec = key_spec(event, self.modifiers)?;
+            if self.shortcuts.binding(action).as_deref() != Some(spec.as_str()) {
+                return None;
+            }
+        }
         // 编辑态下空格是文本，不是折叠开关
         match key {
-            Some(Key::ToggleCollapse) if editing => None,
-            other => other,
+            Key::ToggleCollapse if editing => None,
+            other => Some(other),
         }
     }
 }
@@ -3400,6 +3934,31 @@ enum MenuAction {
     SetFontScale(Option<f32>),
     /// 切换主题（M04-07/09/10）
     SetTheme(usize),
+    /// 打开局部文字样式弹窗（M13-02）
+    OpenRichText,
+    /// 提交标题与富文本区间
+    SetRichText(TopicId, String, Vec<TextRun>),
+    /// 切换某个节点图标（M13-01）
+    ToggleIcon(String),
+    /// 清空节点图标
+    ClearIcons,
+    /// 打开公式弹窗（M13-03）
+    OpenFormula,
+    /// 提交公式源码
+    SetFormula(Option<String>),
+    /// 插入图片 / 移除图片（M13-04）
+    InsertImage,
+    RemoveImage,
+    /// 添加 / 导出 / 清空附件（M13-04）
+    AddAttachment,
+    SaveAttachments,
+    ClearAttachments,
+    /// 打开快捷键设置（M13-05）
+    OpenShortcuts,
+    /// 恢复某个动作的默认绑定
+    ResetShortcut(ShortcutAction),
+    /// 恢复全部默认绑定
+    ResetAllShortcuts,
 }
 
 /// 拖入文件的处理方式。
@@ -3442,6 +4001,81 @@ fn export_layout(
         layout.retain_topics(&keep);
     }
     Ok(layout)
+}
+
+/// 字符下标换算成字节偏移；越界按末尾处理，避免中文标题里切到半个字符。
+fn char_to_byte(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len())
+}
+
+/// 在已有区间上写入一段样式：与 `[start, end)` 重叠的旧区间被切开，
+/// 新样式非空时追加为最后一段（与核心层「后写入覆盖前者」的规则一致）。
+fn apply_run_style(
+    base: &[TextRun],
+    start: usize,
+    end: usize,
+    bold: bool,
+    color: Option<String>,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    for run in base {
+        if run.end <= start || run.start >= end {
+            runs.push(run.clone());
+            continue;
+        }
+        if run.start < start {
+            runs.push(TextRun {
+                end: start,
+                ..run.clone()
+            });
+        }
+        if run.end > end {
+            runs.push(TextRun {
+                start: end,
+                ..run.clone()
+            });
+        }
+    }
+    if start < end && (bold || color.is_some()) {
+        runs.push(TextRun {
+            start,
+            end,
+            bold,
+            color,
+        });
+    }
+    runs
+}
+
+/// 图片扩展名 → MIME；未知类型交给渲染层判定失败并跳过。
+fn image_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn image_filters() -> Vec<FileFilter> {
+    vec![
+        FileFilter::new(
+            "图片 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp)",
+            "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp",
+        ),
+        FileFilter::new("所有文件 (*.*)", "*.*"),
+    ]
 }
 
 /// 标记键转中文名，未知键原样显示（跨版本文件里的自定义标记）。
@@ -3622,6 +4256,9 @@ fn menu_bar(
     branch_layout: Option<LayoutKind>,
     selected: (NodeShape, &om_core::TopicStyle),
     elements: &[ElementEntry],
+    icons: &[String],
+    has_image: bool,
+    attachment_count: usize,
     export_scope: crate::ExportScope,
 ) -> Vec<MenuAction> {
     let (selected_shape, selected_style) = selected;
@@ -3725,6 +4362,76 @@ fn menu_bar(
             });
             if ui.button("节点信息（备注/标记/标签/链接）…").clicked() {
                 actions.push(MenuAction::EditNodeMeta);
+                ui.close();
+            }
+            if ui.button("局部文字样式（加粗/变色）…").clicked() {
+                actions.push(MenuAction::OpenRichText);
+                ui.close();
+            }
+            ui.menu_button("节点图标", |ui| {
+                for (key, label, glyph) in om_core::ICON_PRESETS {
+                    let active = icons.iter().any(|icon| icon == key);
+                    let text = if active {
+                        format!("✓ {glyph} {label}")
+                    } else {
+                        format!("　{glyph} {label}")
+                    };
+                    if ui.button(text).clicked() {
+                        actions.push(MenuAction::ToggleIcon(key.to_owned()));
+                    }
+                }
+                ui.separator();
+                if ui.button("清除全部图标").clicked() {
+                    actions.push(MenuAction::ClearIcons);
+                    ui.close();
+                }
+            });
+            if ui.button("公式…").clicked() {
+                actions.push(MenuAction::OpenFormula);
+                ui.close();
+            }
+            ui.menu_button("图片", |ui| {
+                if ui.button("插入图片…").clicked() {
+                    actions.push(MenuAction::InsertImage);
+                    ui.close();
+                }
+                let remove_label = if has_image {
+                    "移除图片"
+                } else {
+                    "移除图片（当前无图片）"
+                };
+                if ui
+                    .add_enabled(has_image, egui::Button::new(remove_label))
+                    .clicked()
+                {
+                    actions.push(MenuAction::RemoveImage);
+                    ui.close();
+                }
+            });
+            ui.menu_button("附件", |ui| {
+                if ui.button("添加附件…").clicked() {
+                    actions.push(MenuAction::AddAttachment);
+                    ui.close();
+                }
+                let save_label = format!("导出全部附件…（{attachment_count} 个）");
+                if ui
+                    .add_enabled(attachment_count > 0, egui::Button::new(save_label))
+                    .clicked()
+                {
+                    actions.push(MenuAction::SaveAttachments);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(attachment_count > 0, egui::Button::new("清空附件"))
+                    .clicked()
+                {
+                    actions.push(MenuAction::ClearAttachments);
+                    ui.close();
+                }
+            });
+            ui.separator();
+            if ui.button("快捷键设置…").clicked() {
+                actions.push(MenuAction::OpenShortcuts);
                 ui.close();
             }
             ui.menu_button("节点样式", |ui| {
@@ -3982,6 +4689,98 @@ fn map_file_command(logical: &WinitKey, shift: bool) -> Option<FileCommand> {
         "s" => Some(FileCommand::Save),
         _ => None,
     }
+}
+
+/// 自定义动作 ↔ 文档按键：除了「重命名」都能直接复用既有键位处理。
+fn shortcut_key(action: ShortcutAction) -> Key {
+    match action {
+        ShortcutAction::NewChild => Key::Tab,
+        ShortcutAction::NewSibling => Key::Enter,
+        ShortcutAction::Rename => Key::Escape,
+        ShortcutAction::Delete => Key::Delete,
+        ShortcutAction::Collapse => Key::ToggleCollapse,
+        ShortcutAction::Outdent => Key::Outdent,
+        ShortcutAction::Undo => Key::Undo,
+        ShortcutAction::Redo => Key::Redo,
+        ShortcutAction::Copy => Key::Copy,
+        ShortcutAction::Paste => Key::Paste,
+        ShortcutAction::SelectAll => Key::SelectAll,
+    }
+}
+
+/// 默认键位对应的自定义动作；用于判断某个默认键位是否已被用户改派。
+fn shortcut_action_for_key(key: Key) -> Option<ShortcutAction> {
+    match key {
+        Key::Tab => Some(ShortcutAction::NewChild),
+        Key::Enter => Some(ShortcutAction::NewSibling),
+        Key::Delete => Some(ShortcutAction::Delete),
+        Key::ToggleCollapse => Some(ShortcutAction::Collapse),
+        Key::Outdent => Some(ShortcutAction::Outdent),
+        Key::Undo => Some(ShortcutAction::Undo),
+        Key::Redo => Some(ShortcutAction::Redo),
+        Key::Copy => Some(ShortcutAction::Copy),
+        Key::Paste => Some(ShortcutAction::Paste),
+        Key::SelectAll => Some(ShortcutAction::SelectAll),
+        _ => None,
+    }
+}
+
+/// 键名归一化：只保留能写进配置的常用键，其余返回 None（不参与录制）。
+fn named_key_name(key: NamedKey) -> Option<&'static str> {
+    Some(match key {
+        NamedKey::Tab => "Tab",
+        NamedKey::Enter => "Enter",
+        NamedKey::Space => "Space",
+        NamedKey::Backspace => "Backspace",
+        NamedKey::Delete => "Delete",
+        NamedKey::Insert => "Insert",
+        NamedKey::Home => "Home",
+        NamedKey::End => "End",
+        NamedKey::PageUp => "PageUp",
+        NamedKey::PageDown => "PageDown",
+        NamedKey::ArrowLeft => "Left",
+        NamedKey::ArrowRight => "Right",
+        NamedKey::ArrowUp => "Up",
+        NamedKey::ArrowDown => "Down",
+        NamedKey::Escape => "Escape",
+        NamedKey::F1 => "F1",
+        NamedKey::F2 => "F2",
+        NamedKey::F3 => "F3",
+        NamedKey::F4 => "F4",
+        NamedKey::F5 => "F5",
+        NamedKey::F6 => "F6",
+        NamedKey::F7 => "F7",
+        NamedKey::F8 => "F8",
+        NamedKey::F9 => "F9",
+        NamedKey::F10 => "F10",
+        NamedKey::F11 => "F11",
+        NamedKey::F12 => "F12",
+        _ => return None,
+    })
+}
+
+/// 把键盘事件归一化成 `Ctrl+Shift+Z` 形式的绑定串；单独按修饰键返回 None。
+fn key_spec(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> Option<String> {
+    let base = match &event.logical_key {
+        WinitKey::Named(named) => named_key_name(*named)?.to_owned(),
+        WinitKey::Character(text) => text.to_uppercase(),
+        _ => return None,
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let mut spec = String::new();
+    if modifiers.control_key() {
+        spec.push_str("Ctrl+");
+    }
+    if modifiers.alt_key() {
+        spec.push_str("Alt+");
+    }
+    if modifiers.shift_key() {
+        spec.push_str("Shift+");
+    }
+    spec.push_str(&base);
+    Some(spec)
 }
 
 /// 把 winit 逻辑按键翻译成应用语义按键。

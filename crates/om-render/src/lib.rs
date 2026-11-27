@@ -905,14 +905,14 @@ impl Renderer {
             let block_height = text_layout.size.height + formula_height + image_height;
             let block_top = node.rect.y + (node.rect.height - label_height - block_height) * 0.5;
             // 下划线形状没有深色底，根节点文字也不能再画白色
-            let base_color = if let Some(custom) = topic.style.text.as_deref().and_then(parse_hex_color)
-            {
-                custom
-            } else if is_root && !is_selected && shape != shape_code(NodeShape::Underline) {
-                theme.root_text
-            } else {
-                theme.text
-            };
+            let base_color =
+                if let Some(custom) = topic.style.text.as_deref().and_then(parse_hex_color) {
+                    custom
+                } else if is_root && !is_selected && shape != shape_code(NodeShape::Underline) {
+                    theme.root_text
+                } else {
+                    theme.text
+                };
             let glyphs = text.rasterize(&text_layout);
             self.atlas.insert_glyphs(&glyphs);
             for glyph in &glyphs {

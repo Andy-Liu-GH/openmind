@@ -982,9 +982,7 @@ fn measure_node(
     // 图片（M13-04）按像素比例缩到最大展示尺寸后单独占一块
     if let Some(image) = topic.image.as_ref() {
         if let Some([width, height]) = image.display_size(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT) {
-            size.width = size
-                .width
-                .max(width + config.horizontal_padding * 2.0);
+            size.width = size.width.max(width + config.horizontal_padding * 2.0);
             size.height += height + IMAGE_GAP;
         }
     }

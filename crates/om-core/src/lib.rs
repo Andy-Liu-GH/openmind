@@ -244,9 +244,7 @@ impl BinaryAsset {
     /// 没有像素尺寸的（旧文件或附件）返回 None，由渲染层跳过。
     pub fn display_size(&self, max_width: f32, max_height: f32) -> Option<[f32; 2]> {
         let (width, height) = match (self.width, self.height) {
-            (Some(width), Some(height)) if width > 0 && height > 0 => {
-                (width as f32, height as f32)
-            }
+            (Some(width), Some(height)) if width > 0 && height > 0 => (width as f32, height as f32),
             _ => return None,
         };
         let ratio = (max_width / width).min(max_height / height).min(1.0);
@@ -391,8 +389,7 @@ fn take_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
 
 /// 最小 base64 实现：只为了不引入额外依赖，也不依赖网络拉包。
 pub mod base64 {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -1928,11 +1925,7 @@ impl DocumentEditor {
     }
 
     /// 内嵌附件集合（M13-04）。
-    pub fn set_attachments(
-        &mut self,
-        id: TopicId,
-        new: Vec<BinaryAsset>,
-    ) -> Result<(), CoreError> {
+    pub fn set_attachments(&mut self, id: TopicId, new: Vec<BinaryAsset>) -> Result<(), CoreError> {
         let old = self
             .document
             .topic(id)
@@ -3195,10 +3188,7 @@ mod tests {
         editor.set_title(root, "一二三".to_owned()).unwrap();
         // 原标题长 18 字节，新标题只剩 9 字节，落在 9 之前的尾巴要保留
         let expected = 9;
-        assert_eq!(
-            editor.document().topic(root).unwrap().runs[0].end,
-            expected
-        );
+        assert_eq!(editor.document().topic(root).unwrap().runs[0].end, expected);
         editor.set_title(root, "一".to_owned()).unwrap();
         assert!(editor.document().topic(root).unwrap().runs.is_empty());
     }
