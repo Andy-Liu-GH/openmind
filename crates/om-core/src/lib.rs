@@ -114,6 +114,387 @@ impl TopicStyle {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 富文本局部样式（M13-02）：按字节区间覆盖标题的加粗与颜色。
+///
+/// 区间存的是 `title` 的字节偏移，落在这段里的字符按 `bold`/`color` 渲染；
+/// 旧文件没有这个字段时按纯文本处理，标题改动后超出范围的区间会被裁掉。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextRun {
+    pub start: usize,
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    /// 文字色 `#RRGGBB`；None 表示跟随节点/主题文字色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl TextRun {
+    pub fn covers(&self, offset: usize) -> bool {
+        offset >= self.start && offset < self.end
+    }
+
+    fn has_style(&self) -> bool {
+        self.bold || self.color.is_some()
+    }
+
+    fn clamp_to(&mut self, len: usize) -> bool {
+        self.start = self.start.min(len);
+        self.end = self.end.min(len);
+        self.start < self.end
+    }
+}
+
+/// 把 run 列表规整成有序、互不重叠、无空样式的区间。
+/// 标题变短后越界的区间直接丢弃，避免保存后渲染出奇怪的颜色块。
+pub fn normalize_runs(runs: &[TextRun], title_len: usize) -> Vec<TextRun> {
+    let mut kept: Vec<TextRun> = Vec::new();
+    for run in runs {
+        let mut run = run.clone();
+        if !run.clamp_to(title_len) || !run.has_style() {
+            continue;
+        }
+        // 与已有区间重叠时让后写入的样式覆盖前者：先截断，再把新样式追加进去
+        kept = kept
+            .into_iter()
+            .flat_map(|existing| subtract_run(existing, &run))
+            .collect();
+        kept.push(run);
+    }
+    kept.sort_by_key(|run| (run.start, run.end));
+    kept
+}
+
+/// 用 `cut` 挖掉 `source` 覆盖的部分，返回剩下的片段。
+fn subtract_run(source: TextRun, cut: &TextRun) -> Vec<TextRun> {
+    if source.end <= cut.start || source.start >= cut.end {
+        return vec![source];
+    }
+    let mut pieces = Vec::new();
+    if source.start < cut.start {
+        pieces.push(TextRun {
+            end: cut.start,
+            ..source.clone()
+        });
+    }
+    if source.end > cut.end {
+        pieces.push(TextRun {
+            start: cut.end,
+            ..source
+        });
+    }
+    pieces.retain(TextRun::has_style);
+    pieces
+}
+
+/// 内嵌二进制资源（M13-04）：图片与附件都按 base64 塞进 `.omind`，
+/// 文档可以单文件拷贝分享，不依赖外部路径。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BinaryAsset {
+    /// 原始文件名，导出附件时作为默认名。
+    pub name: String,
+    /// MIME 类型，例如 `image/png`。
+    #[serde(default)]
+    pub mime: String,
+    /// base64（标准字母表，带 `=` 补齐）。
+    pub data: String,
+    /// 图片像素宽高；写进文件后布局不必解码就能按比例留位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+impl BinaryAsset {
+    pub fn new(name: impl Into<String>, mime: impl Into<String>, bytes: &[u8]) -> Self {
+        Self {
+            name: name.into(),
+            mime: mime.into(),
+            data: base64::encode(bytes),
+            width: None,
+            height: None,
+        }
+    }
+
+    /// 记录图片像素尺寸（仅对图片有意义），布局层按它算显示比例。
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+
+    pub fn decode(&self) -> Result<Vec<u8>, String> {
+        base64::decode(&self.data)
+    }
+
+    /// 解码后的字节数；用于界面显示与大小提示，不解析内容。
+    pub fn byte_len(&self) -> usize {
+        base64::decoded_len(&self.data)
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+
+    /// 图片在画布上的显示尺寸（已按最大宽高约束等比缩放）；
+    /// 没有像素尺寸的（旧文件或附件）返回 None，由渲染层跳过。
+    pub fn display_size(&self, max_width: f32, max_height: f32) -> Option<[f32; 2]> {
+        let (width, height) = match (self.width, self.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => {
+                (width as f32, height as f32)
+            }
+            _ => return None,
+        };
+        let ratio = (max_width / width).min(max_height / height).min(1.0);
+        Some([width * ratio, height * ratio])
+    }
+}
+
+/// 公式源码转可显示的 Unicode 近似文本（M13-03）。
+///
+/// 不引入 TeX 排版引擎：把常用的希腊字母、运算符、上下标换成 Unicode 字符，
+/// 分数写成 `a/b`，其余保留原样，保证节点里能直接看懂。
+pub fn formula_display(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '$' => {}
+            '\\' => {
+                let mut name = String::new();
+                while let Some(next) = chars.peek().copied() {
+                    if next.is_ascii_alphabetic() {
+                        name.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                match name.as_str() {
+                    "alpha" => out.push('α'),
+                    "beta" => out.push('β'),
+                    "gamma" => out.push('γ'),
+                    "delta" => out.push('δ'),
+                    "theta" => out.push('θ'),
+                    "lambda" => out.push('λ'),
+                    "mu" => out.push('μ'),
+                    "pi" => out.push('π'),
+                    "sigma" => out.push('σ'),
+                    "phi" => out.push('φ'),
+                    "omega" => out.push('ω'),
+                    "sum" => out.push('∑'),
+                    "prod" => out.push('∏'),
+                    "int" => out.push('∫'),
+                    "infty" => out.push('∞'),
+                    "times" => out.push('×'),
+                    "div" => out.push('÷'),
+                    "pm" => out.push('±'),
+                    "leq" | "le" => out.push('≤'),
+                    "geq" | "ge" => out.push('≥'),
+                    "neq" | "ne" => out.push('≠'),
+                    "approx" => out.push('≈'),
+                    "sqrt" => out.push('√'),
+                    "cdot" => out.push('·'),
+                    "degree" => out.push('°'),
+                    "rightarrow" | "to" => out.push('→'),
+                    "leftarrow" => out.push('←'),
+                    "left" | "right" | "text" | "mathrm" | "mathbf" | "quad" | "qquad" => {}
+                    "frac" => {
+                        // \frac{a}{b} → a/b
+                        let numerator = take_braced(&mut chars);
+                        let denominator = take_braced(&mut chars);
+                        if numerator.is_empty() && denominator.is_empty() {
+                            out.push('/');
+                        } else {
+                            out.push_str(&numerator);
+                            out.push('/');
+                            out.push_str(&denominator);
+                        }
+                    }
+                    "" => out.push(character),
+                    other => {
+                        // 未知命令按原文保留，避免静默丢内容
+                        out.push('\\');
+                        out.push_str(other);
+                    }
+                }
+            }
+            '^' => {
+                if let Some(next) = chars.peek().copied() {
+                    let superscript = match next {
+                        '0' => Some('⁰'),
+                        '1' => Some('¹'),
+                        '2' => Some('²'),
+                        '3' => Some('³'),
+                        '4' => Some('⁴'),
+                        '5' => Some('⁵'),
+                        '6' => Some('⁶'),
+                        '7' => Some('⁷'),
+                        '8' => Some('⁸'),
+                        '9' => Some('⁹'),
+                        'n' => Some('ⁿ'),
+                        '+' => Some('⁺'),
+                        '-' => Some('⁻'),
+                        _ => None,
+                    };
+                    if let Some(superscript) = superscript {
+                        out.push(superscript);
+                        chars.next();
+                    } else {
+                        out.push('^');
+                    }
+                } else {
+                    out.push('^');
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// 从 `{...}` 里取内容；没有花括号时取一个字符。
+fn take_braced(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    while matches!(chars.peek(), Some(character) if character.is_whitespace()) {
+        chars.next();
+    }
+    match chars.next() {
+        Some('{') => {
+            let mut depth = 1;
+            let mut content = String::new();
+            for character in chars.by_ref() {
+                match character {
+                    '{' => {
+                        depth += 1;
+                        content.push(character);
+                    }
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        content.push(character);
+                    }
+                    other => content.push(other),
+                }
+            }
+            content
+        }
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// 最小 base64 实现：只为了不引入额外依赖，也不依赖网络拉包。
+pub mod base64 {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+            out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(triple >> 6) as usize & 0x3f] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[triple as usize & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(decoded_len(text));
+        let mut buffer: u32 = 0;
+        let mut bits = 0;
+        for byte in text.bytes() {
+            if byte.is_ascii_whitespace() || byte == b'=' {
+                continue;
+            }
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(format!("base64 含非法字符: {}", byte as char)),
+            } as u32;
+            buffer = (buffer << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 不解码也能算出字节数，用于界面上的体积提示。
+    pub fn decoded_len(text: &str) -> usize {
+        let symbols = text
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=')
+            .count();
+        symbols * 3 / 4
+    }
+}
+
+/// 节点图标库（M13-01）：键名写进文件，未知键按灰色圆点兜底。
+/// 图形取自内置字体的符号字符，渲染层直接当字形画。
+pub const ICON_PRESETS: [(&str, &str, &str); 20] = [
+    ("star", "星标", "★"),
+    ("check", "完成", "✔"),
+    ("cross", "未完成", "✘"),
+    ("flag", "旗标", "⚑"),
+    ("warn", "警告", "⚠"),
+    ("heart", "喜欢", "♥"),
+    ("idea", "想法", "✎"),
+    ("plus", "补充", "✚"),
+    ("arrow", "指向", "➜"),
+    ("circle", "圆点", "●"),
+    ("square", "方块", "■"),
+    ("diamond", "菱形", "◆"),
+    ("triangle", "三角", "▲"),
+    ("one", "1", "①"),
+    ("two", "2", "②"),
+    ("three", "3", "③"),
+    ("sun", "天气", "☀"),
+    ("mail", "邮件", "✉"),
+    ("clock", "时间", "◷"),
+    ("pin", "重点", "✦"),
+];
+
+/// 图标键 → 显示字符；未知键返回 `None`，渲染层按兜底圆点处理。
+pub fn icon_glyph(key: &str) -> Option<&'static str> {
+    ICON_PRESETS
+        .iter()
+        .find(|(preset, _, _)| *preset == key)
+        .map(|(_, _, glyph)| *glyph)
+}
+
+/// 图标键 → 中文名。
+pub fn icon_label(key: &str) -> Option<&'static str> {
+    ICON_PRESETS
+        .iter()
+        .find(|(preset, _, _)| *preset == key)
+        .map(|(_, label, _)| *label)
+}
+
 /// 未知字段透传表。读取时收集本版本不认识的键，保存时原样写回，
 /// 保证用新版本写入的文件被旧版本打开再保存后不丢数据。
 pub type ExtraMap = BTreeMap<String, serde_json::Value>;
@@ -162,6 +543,21 @@ pub struct Topic {
     /// 超链接（M06-06）：URL 或本地文件路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperlink: Option<String>,
+    /// 富文本局部样式（M13-02）：标题按区间加粗/变色，区间为空表示纯文本。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TextRun>,
+    /// 节点图标（M13-01）：预设键名列表，画在标记左侧。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icons: Vec<String>,
+    /// 公式（M13-03）：LaTeX 子集源码，渲染层转成近似 Unicode 排版。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    /// 内嵌图片（M13-04）：base64 存在文档里，随文件一起走。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<BinaryAsset>,
+    /// 内嵌附件（M13-04）：不参与画布排版，只在节点上挂一个回形针标记。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BinaryAsset>,
     #[serde(flatten)]
     pub extra: ExtraMap,
 }
@@ -193,6 +589,18 @@ pub struct TopicSnapshot {
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperlink: Option<String>,
+    /// 富文本 run、图标、公式、图片、附件都随快照保存（M13），
+    /// 否则删除撤销或复制粘贴会静默丢样式。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TextRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<BinaryAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BinaryAsset>,
     /// 删除后撤销需要连同未知字段一起恢复，否则一次撤销会静默丢数据。
     pub extra: ExtraMap,
 }
@@ -334,6 +742,36 @@ pub enum EditOp {
         old: Option<String>,
         new: Option<String>,
     },
+    /// 标题的富文本局部样式（M13-02）。
+    SetRuns {
+        id: TopicId,
+        old: Vec<TextRun>,
+        new: Vec<TextRun>,
+    },
+    /// 节点图标集合（M13-01）。
+    SetIcons {
+        id: TopicId,
+        old: Vec<String>,
+        new: Vec<String>,
+    },
+    /// 公式源码（M13-03）；None = 没有公式。
+    SetFormula {
+        id: TopicId,
+        old: Option<String>,
+        new: Option<String>,
+    },
+    /// 内嵌图片（M13-04）；None = 移除图片。
+    SetImage {
+        id: TopicId,
+        old: Option<BinaryAsset>,
+        new: Option<BinaryAsset>,
+    },
+    /// 内嵌附件集合（M13-04）。
+    SetAttachments {
+        id: TopicId,
+        old: Vec<BinaryAsset>,
+        new: Vec<BinaryAsset>,
+    },
     /// 高级结构元素（M11）：增删都带完整元素，撤销/重做无需再查文档。
     AddRelationship {
         relationship: Relationship,
@@ -412,6 +850,11 @@ impl Document {
             markers: Vec::new(),
             labels: Vec::new(),
             hyperlink: None,
+            runs: Vec::new(),
+            icons: Vec::new(),
+            formula: None,
+            image: None,
+            attachments: Vec::new(),
             extra: ExtraMap::new(),
         };
         Self {
@@ -577,6 +1020,11 @@ impl Document {
             markers: topic.markers.clone(),
             labels: topic.labels.clone(),
             hyperlink: topic.hyperlink.clone(),
+            runs: topic.runs.clone(),
+            icons: topic.icons.clone(),
+            formula: topic.formula.clone(),
+            image: topic.image.clone(),
+            attachments: topic.attachments.clone(),
             extra: topic.extra.clone(),
         })
     }
@@ -611,6 +1059,11 @@ impl Document {
             markers: topic.markers,
             labels: topic.labels,
             hyperlink: topic.hyperlink,
+            runs: topic.runs,
+            icons: topic.icons,
+            formula: topic.formula,
+            image: topic.image,
+            attachments: topic.attachments,
             extra: topic.extra,
         })
     }
@@ -657,6 +1110,11 @@ impl Document {
                 markers: snapshot.markers.clone(),
                 labels: snapshot.labels.clone(),
                 hyperlink: snapshot.hyperlink.clone(),
+                runs: normalize_runs(&snapshot.runs, snapshot.title.len()),
+                icons: snapshot.icons.clone(),
+                formula: snapshot.formula.clone(),
+                image: snapshot.image.clone(),
+                attachments: snapshot.attachments.clone(),
                 extra: snapshot.extra.clone(),
             },
         );
@@ -744,6 +1202,42 @@ impl Document {
                     .hyperlink = new.clone();
                 Ok(())
             }
+            EditOp::SetRuns { id, new, .. } => {
+                let topic = self
+                    .topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?;
+                topic.runs = normalize_runs(new, topic.title.len());
+                Ok(())
+            }
+            EditOp::SetIcons { id, new, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .icons = new.clone();
+                Ok(())
+            }
+            EditOp::SetFormula { id, new, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .formula = new.clone();
+                Ok(())
+            }
+            EditOp::SetImage { id, new, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .image = new.clone();
+                Ok(())
+            }
+            EditOp::SetAttachments { id, new, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .attachments = new.clone();
+                Ok(())
+            }
             EditOp::AddRelationship { relationship } => {
                 if self
                     .relationships
@@ -808,10 +1302,13 @@ impl Document {
                 Ok(())
             }
             EditOp::SetTitle { id, new, .. } => {
-                self.topics
+                let topic = self
+                    .topics
                     .get_mut(id)
-                    .ok_or(CoreError::UnknownTopic(*id))?
-                    .title = new.clone();
+                    .ok_or(CoreError::UnknownTopic(*id))?;
+                topic.title = new.clone();
+                // 标题变短后旧的富文本区间可能越界，按新长度裁掉
+                topic.runs = normalize_runs(&topic.runs, topic.title.len());
                 Ok(())
             }
             EditOp::SetCollapsed { id, new, .. } => {
@@ -942,6 +1439,42 @@ impl Document {
                     .hyperlink = old.clone();
                 Ok(())
             }
+            EditOp::SetRuns { id, old, .. } => {
+                let topic = self
+                    .topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?;
+                topic.runs = normalize_runs(old, topic.title.len());
+                Ok(())
+            }
+            EditOp::SetIcons { id, old, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .icons = old.clone();
+                Ok(())
+            }
+            EditOp::SetFormula { id, old, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .formula = old.clone();
+                Ok(())
+            }
+            EditOp::SetImage { id, old, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .image = old.clone();
+                Ok(())
+            }
+            EditOp::SetAttachments { id, old, .. } => {
+                self.topics
+                    .get_mut(id)
+                    .ok_or(CoreError::UnknownTopic(*id))?
+                    .attachments = old.clone();
+                Ok(())
+            }
             EditOp::AddRelationship { relationship } => {
                 self.relationships
                     .retain(|element| element.id != relationship.id);
@@ -1011,10 +1544,12 @@ impl Document {
                 self.attach_snapshot(Some(*parent), (*index).min(capacity), subtree)
             }
             EditOp::SetTitle { id, old, .. } => {
-                self.topics
+                let topic = self
+                    .topics
                     .get_mut(id)
-                    .ok_or(CoreError::UnknownTopic(*id))?
-                    .title = old.clone();
+                    .ok_or(CoreError::UnknownTopic(*id))?;
+                topic.title = old.clone();
+                topic.runs = normalize_runs(&topic.runs, topic.title.len());
                 Ok(())
             }
             EditOp::SetCollapsed { id, old, .. } => {
@@ -1133,6 +1668,11 @@ impl DocumentEditor {
                 markers: Vec::new(),
                 labels: Vec::new(),
                 hyperlink: None,
+                runs: Vec::new(),
+                icons: Vec::new(),
+                formula: None,
+                image: None,
+                attachments: Vec::new(),
                 extra: ExtraMap::new(),
             },
         })?;
@@ -1160,6 +1700,11 @@ impl DocumentEditor {
                 markers: Vec::new(),
                 labels: Vec::new(),
                 hyperlink: None,
+                runs: Vec::new(),
+                icons: Vec::new(),
+                formula: None,
+                image: None,
+                attachments: Vec::new(),
                 extra: ExtraMap::new(),
             },
         })?;
@@ -1326,6 +1871,78 @@ impl DocumentEditor {
             return Ok(());
         }
         self.execute(EditOp::SetHyperlink { id, old, new })
+    }
+
+    /// 标题的富文本区间（M13-02）；越界或空样式的区间会被丢弃。
+    pub fn set_runs(&mut self, id: TopicId, new: Vec<TextRun>) -> Result<(), CoreError> {
+        let topic = self.document.topic(id).ok_or(CoreError::UnknownTopic(id))?;
+        let old = topic.runs.clone();
+        let new = normalize_runs(&new, topic.title.len());
+        if old == new {
+            return Ok(());
+        }
+        self.execute(EditOp::SetRuns { id, old, new })
+    }
+
+    /// 节点图标（M13-01）：未知键保留在文件里，只是渲染成兜底圆点。
+    pub fn set_icons(&mut self, id: TopicId, new: Vec<String>) -> Result<(), CoreError> {
+        let old = self
+            .document
+            .topic(id)
+            .ok_or(CoreError::UnknownTopic(id))?
+            .icons
+            .clone();
+        if old == new {
+            return Ok(());
+        }
+        self.execute(EditOp::SetIcons { id, old, new })
+    }
+
+    /// 公式（M13-03）；空白字符串按「没有公式」处理。
+    pub fn set_formula(&mut self, id: TopicId, new: Option<String>) -> Result<(), CoreError> {
+        let new = new.filter(|value| !value.trim().is_empty());
+        let old = self
+            .document
+            .topic(id)
+            .ok_or(CoreError::UnknownTopic(id))?
+            .formula
+            .clone();
+        if old == new {
+            return Ok(());
+        }
+        self.execute(EditOp::SetFormula { id, old, new })
+    }
+
+    /// 内嵌图片（M13-04）；None 表示移除。
+    pub fn set_image(&mut self, id: TopicId, new: Option<BinaryAsset>) -> Result<(), CoreError> {
+        let old = self
+            .document
+            .topic(id)
+            .ok_or(CoreError::UnknownTopic(id))?
+            .image
+            .clone();
+        if old == new {
+            return Ok(());
+        }
+        self.execute(EditOp::SetImage { id, old, new })
+    }
+
+    /// 内嵌附件集合（M13-04）。
+    pub fn set_attachments(
+        &mut self,
+        id: TopicId,
+        new: Vec<BinaryAsset>,
+    ) -> Result<(), CoreError> {
+        let old = self
+            .document
+            .topic(id)
+            .ok_or(CoreError::UnknownTopic(id))?
+            .attachments
+            .clone();
+        if old == new {
+            return Ok(());
+        }
+        self.execute(EditOp::SetAttachments { id, old, new })
     }
 
     fn allocate_element_id(&mut self) -> ElementId {
@@ -1693,6 +2310,11 @@ impl DocumentEditor {
             markers: snapshot.markers.clone(),
             labels: snapshot.labels.clone(),
             hyperlink: snapshot.hyperlink.clone(),
+            runs: snapshot.runs.clone(),
+            icons: snapshot.icons.clone(),
+            formula: snapshot.formula.clone(),
+            image: snapshot.image.clone(),
+            attachments: snapshot.attachments.clone(),
             extra: snapshot.extra.clone(),
         }
     }
@@ -2487,5 +3109,161 @@ mod tests {
         let json = serde_json::to_string(editor.document()).unwrap();
         let back: Document = serde_json::from_str(&json).unwrap();
         assert_eq!(back.topic(child).unwrap().style.font_scale, Some(1.4));
+    }
+
+    #[test]
+    fn base64_round_trips_binary_payloads() {
+        for bytes in [
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            (0..=255u8).collect::<Vec<_>>(),
+        ] {
+            let encoded = base64::encode(&bytes);
+            assert_eq!(base64::decode(&encoded).unwrap(), bytes);
+            assert_eq!(base64::decoded_len(&encoded), bytes.len());
+        }
+        assert_eq!(base64::encode(b"hi"), "aGk=");
+        assert!(base64::decode("@@@").is_err());
+    }
+
+    #[test]
+    fn rich_text_runs_are_normalized_and_survive_undo() {
+        let mut editor = DocumentEditor::new("项目计划");
+        let root = editor.document().root();
+        let runs = vec![
+            TextRun {
+                start: 0,
+                end: 6,
+                bold: true,
+                color: Some("#c0392b".to_owned()),
+            },
+            // 与上一段重叠：后写入的覆盖前者，重叠部分只保留新样式
+            TextRun {
+                start: 3,
+                end: 9,
+                bold: false,
+                color: Some("#1f4e9c".to_owned()),
+            },
+            // 没有任何样式，应该被丢掉
+            TextRun {
+                start: 9,
+                end: 12,
+                bold: false,
+                color: None,
+            },
+            // 越界区间被裁掉
+            TextRun {
+                start: 6,
+                end: 100,
+                bold: true,
+                color: None,
+            },
+        ];
+        editor.set_runs(root, runs).unwrap();
+        let topic = editor.document().topic(root).unwrap().clone();
+        assert_eq!(topic.runs.len(), 3);
+        assert_eq!((topic.runs[0].start, topic.runs[0].end), (0, 3));
+        assert!(topic.runs[0].bold);
+        assert_eq!((topic.runs[1].start, topic.runs[1].end), (3, 6));
+        assert_eq!(topic.runs[1].color.as_deref(), Some("#1f4e9c"));
+        assert_eq!((topic.runs[2].start, topic.runs[2].end), (6, 12));
+
+        editor.undo().unwrap();
+        assert!(editor.document().topic(root).unwrap().runs.is_empty());
+        editor.redo().unwrap();
+        assert_eq!(editor.document().topic(root).unwrap().runs.len(), 3);
+    }
+
+    #[test]
+    fn title_shrink_clamps_rich_text_runs() {
+        let mut editor = DocumentEditor::new("一二三四五六");
+        let root = editor.document().root();
+        editor
+            .set_runs(
+                root,
+                vec![TextRun {
+                    start: 6,
+                    end: 18,
+                    bold: true,
+                    color: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(editor.document().topic(root).unwrap().runs.len(), 1);
+        editor.set_title(root, "一二三".to_owned()).unwrap();
+        // 原标题长 18 字节，新标题只剩 9 字节，落在 9 之前的尾巴要保留
+        let expected = 9;
+        assert_eq!(
+            editor.document().topic(root).unwrap().runs[0].end,
+            expected
+        );
+        editor.set_title(root, "一".to_owned()).unwrap();
+        assert!(editor.document().topic(root).unwrap().runs.is_empty());
+    }
+
+    #[test]
+    fn icons_formula_image_and_attachments_persist() {
+        let mut editor = DocumentEditor::new("根");
+        let root = editor.document().root();
+        editor
+            .set_icons(root, vec!["star".to_owned(), "idea".to_owned()])
+            .unwrap();
+        editor
+            .set_formula(root, Some("\\frac{a}{b} + \\alpha^2".to_owned()))
+            .unwrap();
+        let image = BinaryAsset::new("图.png", "image/png", b"pngbytes").with_size(320, 200);
+        editor.set_image(root, Some(image.clone())).unwrap();
+        let attachment = BinaryAsset::new("说明.txt", "text/plain", b"hello");
+        editor
+            .set_attachments(root, vec![attachment.clone()])
+            .unwrap();
+
+        let json = serde_json::to_string(editor.document()).unwrap();
+        let back: Document = serde_json::from_str(&json).unwrap();
+        let topic = back.topic(root).unwrap();
+        assert_eq!(topic.icons, vec!["star".to_owned(), "idea".to_owned()]);
+        assert_eq!(topic.image.as_ref().unwrap().name, "图.png");
+        assert_eq!(topic.image.as_ref().unwrap().decode().unwrap(), b"pngbytes");
+        assert_eq!(
+            topic
+                .image
+                .as_ref()
+                .unwrap()
+                .display_size(200.0, 160.0)
+                .unwrap()[0],
+            200.0
+        );
+        assert_eq!(topic.attachments[0].name, "说明.txt");
+        assert_eq!(topic.attachments[0].decode().unwrap(), b"hello");
+
+        // 删除节点再撤销，图片与 run 都要一起回来
+        let snapshot = editor.snapshot_of(root).unwrap();
+        assert_eq!(snapshot.image.unwrap(), image);
+        assert_eq!(snapshot.attachments, vec![attachment]);
+    }
+
+    #[test]
+    fn formula_source_turns_into_readable_text() {
+        assert_eq!(formula_display("$\\alpha^2 + \\beta$"), "α² + β");
+        assert_eq!(formula_display("\\frac{a}{b}"), "a/b");
+        assert_eq!(formula_display("\\sqrt{x} \\leq 3"), "√{x} ≤ 3");
+        assert_eq!(formula_display("a \\times b"), "a × b");
+        assert_eq!(formula_display("\\unknowncmd"), "\\unknowncmd");
+        assert_eq!(formula_display(""), "");
+    }
+
+    #[test]
+    fn icon_presets_have_unique_keys_and_glyphs() {
+        let mut keys = std::collections::BTreeSet::new();
+        for (key, label, glyph) in ICON_PRESETS {
+            assert!(keys.insert(key), "图标键重复: {key}");
+            assert!(!label.is_empty());
+            assert_eq!(glyph.chars().count(), 1, "图标 {key} 应只有一个字符");
+            assert_eq!(icon_glyph(key), Some(glyph));
+            assert_eq!(icon_label(key), Some(label));
+        }
+        assert_eq!(icon_glyph("unknown"), None);
     }
 }

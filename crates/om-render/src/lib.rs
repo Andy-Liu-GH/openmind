@@ -234,6 +234,8 @@ pub struct RenderStats {
     pub visible_node_count: usize,
     pub edge_vertex_count: usize,
     pub glyph_instance_count: usize,
+    /// 本帧绘制的内嵌图片张数（M13-04），压测与冒烟用它确认图片路径确实跑到。
+    pub image_instance_count: usize,
     pub atlas_glyph_count: usize,
     pub font_generation: u64,
     pub camera_scale: f32,
@@ -278,6 +280,8 @@ struct Pipelines {
     node: wgpu::RenderPipeline,
     glyph: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
+    /// 内嵌图片（M13-04）：RGBA 采样，颜色由实例给（白色即原色）。
+    image: wgpu::RenderPipeline,
 }
 
 pub struct Renderer {
@@ -288,6 +292,8 @@ pub struct Renderer {
     texture_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
     atlas: GlyphAtlas,
+    /// 图片纹理缓存：按 base64 内容哈希复用，节点重复引用同一张图只上传一次。
+    images: HashMap<u64, ImageTexture>,
     adapter: String,
     backend: String,
 }
@@ -381,6 +387,7 @@ impl Renderer {
             texture_layout,
             pipelines: HashMap::new(),
             atlas: GlyphAtlas::new(),
+            images: HashMap::new(),
             adapter: "external-device".to_owned(),
             backend: "unknown".to_owned(),
         })
@@ -421,8 +428,83 @@ impl Renderer {
                 &self.texture_layout,
             ),
             edge: create_edge_pipeline(&self.device, format, &self.camera_layout),
+            image: create_image_pipeline(
+                &self.device,
+                format,
+                &self.camera_layout,
+                &self.instance_layout,
+                &self.texture_layout,
+            ),
         };
         self.pipelines.insert(format, pipelines);
+        Ok(())
+    }
+
+    /// 确保图片纹理已上传（M13-04）；按内容哈希复用，解码失败只跳过这张图。
+    fn ensure_image(&mut self, key: u64, asset: &om_core::BinaryAsset) -> Result<(), String> {
+        if self.images.contains_key(&key) {
+            return Ok(());
+        }
+        let bytes = asset.decode()?;
+        let decoded = image::load_from_memory(&bytes)
+            .map_err(|error| format!("图片解码失败: {error}"))?
+            .to_rgba8();
+        let (width, height) = decoded.dimensions();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("node image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &decoded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image texture"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        self.images.insert(key, ImageTexture { bind });
         Ok(())
     }
 
@@ -740,6 +822,9 @@ impl Renderer {
         let mut nodes = Vec::with_capacity(visible.len());
         let mut glyph_instances = Vec::new();
         glyph_instances.extend(back_glyphs);
+        // 图片按纹理分组累积，最后统一建缓冲与绑定组（M13-04）
+        let mut image_instances: std::collections::BTreeMap<u64, Vec<GlyphInstance>> =
+            std::collections::BTreeMap::new();
         for node in &visible {
             let topic = document.topic(node.id).expect("layout topic exists");
             let is_root = node.id == document.root();
@@ -794,10 +879,33 @@ impl Renderer {
                     .height
             };
             let text_x = node.rect.x + options.layout.horizontal_padding * scale;
-            let text_y =
-                node.rect.y + (node.rect.height - label_height - text_layout.size.height) * 0.5;
+            // 公式与图片（M13-03/04）跟标题一起竖排成内容块，标签固定在节点底部
+            let formula_text = topic
+                .formula
+                .as_deref()
+                .map(om_core::formula_display)
+                .filter(|value| !value.is_empty());
+            let formula_layout = formula_text.as_ref().map(|value| {
+                text.layout_scaled(value, options.layout.max_text_width * scale, scale)
+            });
+            let image_size = topic
+                .image
+                .as_ref()
+                .and_then(|asset| {
+                    asset.display_size(om_layout::IMAGE_MAX_WIDTH, om_layout::IMAGE_MAX_HEIGHT)
+                })
+                .map(|[width, height]| [width * scale, height * scale]);
+            let formula_height = formula_layout
+                .as_ref()
+                .map(|layout| layout.size.height + om_layout::FORMULA_GAP * scale)
+                .unwrap_or(0.0);
+            let image_height = image_size
+                .map(|size| size[1] + om_layout::IMAGE_GAP * scale)
+                .unwrap_or(0.0);
+            let block_height = text_layout.size.height + formula_height + image_height;
+            let block_top = node.rect.y + (node.rect.height - label_height - block_height) * 0.5;
             // 下划线形状没有深色底，根节点文字也不能再画白色
-            let color = if let Some(custom) = topic.style.text.as_deref().and_then(parse_hex_color)
+            let base_color = if let Some(custom) = topic.style.text.as_deref().and_then(parse_hex_color)
             {
                 custom
             } else if is_root && !is_selected && shape != shape_code(NodeShape::Underline) {
@@ -814,16 +922,87 @@ impl Renderer {
                 let Some(uv) = self.atlas.uv((glyph.generation, glyph.cache_key)) else {
                     continue;
                 };
-                glyph_instances.push(GlyphInstance {
-                    rect: [
-                        text_x + glyph.x as f32,
-                        text_y + glyph.y as f32,
-                        glyph.width as f32,
-                        glyph.height as f32,
-                    ],
-                    uv,
-                    color,
-                });
+                let run = run_at(&topic.runs, glyph.start);
+                let color = run
+                    .and_then(|run| run.color.as_deref())
+                    .and_then(parse_hex_color)
+                    .unwrap_or(base_color);
+                let rect = [
+                    text_x + glyph.x as f32,
+                    block_top + glyph.y as f32,
+                    glyph.width as f32,
+                    glyph.height as f32,
+                ];
+                glyph_instances.push(GlyphInstance { rect, uv, color });
+                // 加粗用横向重描一次模拟，不改排版宽度（M13-02）
+                if run.is_some_and(|run| run.bold) {
+                    glyph_instances.push(GlyphInstance {
+                        rect: [rect[0] + 0.7 * scale, rect[1], rect[2], rect[3]],
+                        uv,
+                        color,
+                    });
+                }
+            }
+            if let Some(layout) = formula_layout {
+                let top = block_top + text_layout.size.height + om_layout::FORMULA_GAP * scale;
+                // 淡色底框把公式行与标题分开
+                push_rounded_rect(
+                    &mut nodes,
+                    Rect {
+                        x: text_x - 4.0 * scale,
+                        y: top - 2.0 * scale,
+                        width: layout.size.width + 8.0 * scale,
+                        height: layout.size.height + 4.0 * scale,
+                    },
+                    [0.90, 0.92, 0.95, 0.95],
+                    4.0 * scale,
+                );
+                let formula_glyphs = text.rasterize(&layout);
+                self.atlas.insert_glyphs(&formula_glyphs);
+                for glyph in &formula_glyphs {
+                    if glyph.width == 0 || glyph.height == 0 {
+                        continue;
+                    }
+                    let Some(uv) = self.atlas.uv((glyph.generation, glyph.cache_key)) else {
+                        continue;
+                    };
+                    glyph_instances.push(GlyphInstance {
+                        rect: [
+                            text_x + glyph.x as f32,
+                            top + glyph.y as f32,
+                            glyph.width as f32,
+                            glyph.height as f32,
+                        ],
+                        uv,
+                        color: [0.22, 0.30, 0.42, 1.0],
+                    });
+                }
+            }
+            if let (Some(asset), Some(size)) = (topic.image.as_ref(), image_size) {
+                let key = image_key(&asset.data);
+                if self.ensure_image(key, asset).is_ok() {
+                    let top = block_top
+                        + text_layout.size.height
+                        + formula_height
+                        + om_layout::IMAGE_GAP * scale;
+                    // 图片留白边，避免和节点边框粘在一起
+                    push_rounded_rect(
+                        &mut nodes,
+                        Rect {
+                            x: text_x - 2.0 * scale,
+                            y: top - 2.0 * scale,
+                            width: size[0] + 4.0 * scale,
+                            height: size[1] + 4.0 * scale,
+                        },
+                        [1.0, 1.0, 1.0, 0.85],
+                        3.0 * scale,
+                    );
+                    image_instances.entry(key).or_default().push(GlyphInstance {
+                        rect: [text_x, top, size[0], size[1]],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                    });
+                }
             }
 
             if !label_text.is_empty() {
@@ -891,6 +1070,67 @@ impl Renderer {
                     marker_color(marker),
                     size * 0.5,
                 );
+                cursor -= slot;
+            }
+            // 附件回形针（M13-04）
+            if !topic.attachments.is_empty() {
+                let slot = om_layout::ATTACH_SLOT * scale;
+                push_rounded_rect(
+                    &mut nodes,
+                    Rect {
+                        x: cursor - slot + 2.0 * scale,
+                        y: node.rect.y + options.layout.vertical_padding * scale,
+                        width: 8.0 * scale,
+                        height: 4.0 * scale,
+                    },
+                    [0.55, 0.40, 0.24, 1.0],
+                    2.0 * scale,
+                );
+                cursor -= slot;
+            }
+            // 图标库（M13-01）：每个图标一个圆底加符号，未知键画灰点兜底
+            for icon in topic.icons.iter().rev() {
+                let slot = om_layout::ICON_SLOT * scale;
+                let center_x = cursor - slot * 0.5;
+                let center_y = node.rect.y + node.rect.height * 0.5;
+                let radius = 7.5 * scale;
+                push_rounded_rect(
+                    &mut nodes,
+                    Rect {
+                        x: center_x - radius,
+                        y: center_y - radius,
+                        width: radius * 2.0,
+                        height: radius * 2.0,
+                    },
+                    [0.94, 0.95, 0.93, 1.0],
+                    radius,
+                );
+                match om_core::icon_glyph(icon) {
+                    Some(symbol) => {
+                        push_text_glyphs(
+                            &mut self.atlas,
+                            text,
+                            symbol,
+                            [center_x, center_y],
+                            slot,
+                            scale * 0.72,
+                            icon_color(icon),
+                            true,
+                            &mut glyph_instances,
+                        );
+                    }
+                    None => push_rounded_rect(
+                        &mut nodes,
+                        Rect {
+                            x: center_x - 3.0 * scale,
+                            y: center_y - 3.0 * scale,
+                            width: 6.0 * scale,
+                            height: 6.0 * scale,
+                        },
+                        [0.55, 0.58, 0.60, 1.0],
+                        3.0 * scale,
+                    ),
+                }
                 cursor -= slot;
             }
         }
@@ -1111,6 +1351,33 @@ impl Renderer {
             }],
         });
 
+        // 图片：每张纹理一批实例，纹理绑定取自缓存
+        let mut image_batches = Vec::with_capacity(image_instances.len());
+        for (key, instances) in &image_instances {
+            let Some(texture) = self.images.get(key) else {
+                continue;
+            };
+            let buffer = storage_buffer(
+                &self.device,
+                &self.queue,
+                "images",
+                bytemuck::cast_slice(instances),
+            );
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("image instances"),
+                layout: &self.instance_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            image_batches.push(ImageBatch {
+                bind,
+                count: instances.len() as u32,
+                texture: texture.bind.clone(),
+            });
+        }
+
         Ok(Prepared {
             camera_bind,
             node_bind,
@@ -1118,6 +1385,7 @@ impl Renderer {
             glyph_bind,
             atlas_bind,
             edge_buffer,
+            image_batches,
             node_count: nodes.len() as u32,
             back_node_count: back_nodes.len() as u32,
             glyph_count: glyph_instances.len() as u32,
@@ -1131,6 +1399,7 @@ impl Renderer {
                 visible_node_count: visible.len(),
                 edge_vertex_count: edges.len(),
                 glyph_instance_count: glyph_instances.len(),
+                image_instance_count: image_instances.values().map(Vec::len).sum(),
                 atlas_glyph_count: self.atlas.entry_count(),
                 font_generation: text.generation(),
                 camera_scale: view.zoom,
@@ -1184,6 +1453,19 @@ impl Renderer {
             pass.set_bind_group(0, &prepared.camera_bind, &[]);
             pass.set_bind_group(1, &prepared.node_bind, &[]);
             pass.draw(0..6, 0..prepared.node_count);
+        }
+        // 图片画在节点底色之上、字形之下（M13-04）
+        if !prepared.image_batches.is_empty() {
+            pass.set_pipeline(&pipelines.image);
+            pass.set_bind_group(0, &prepared.camera_bind, &[]);
+            for batch in &prepared.image_batches {
+                if batch.count == 0 {
+                    continue;
+                }
+                pass.set_bind_group(1, &batch.texture, &[]);
+                pass.set_bind_group(2, &batch.bind, &[]);
+                pass.draw(0..6, 0..batch.count);
+            }
         }
         if prepared.glyph_count > 0 {
             pass.set_pipeline(&pipelines.glyph);
@@ -1320,12 +1602,28 @@ struct Prepared {
     glyph_bind: wgpu::BindGroup,
     atlas_bind: wgpu::BindGroup,
     edge_buffer: wgpu::Buffer,
+    /// 节点内嵌图片（M13-04）：每张纹理一批，按纹理顺序各自绑定后绘制。
+    image_batches: Vec<ImageBatch>,
     node_count: u32,
     back_node_count: u32,
     glyph_count: u32,
     edge_vertex_count: u32,
     stats: RenderStats,
     _keep_alive: Vec<wgpu::Buffer>,
+}
+
+/// 同一张图片纹理的所有可见实例，合成一次 draw call。
+struct ImageBatch {
+    /// 实例缓冲的绑定组（缓冲由绑定组持有，不需要单独保留句柄）。
+    bind: wgpu::BindGroup,
+    /// 该纹理自己的采样绑定（与实例绑定分开，record 时分别设到 group 1/2）。
+    texture: wgpu::BindGroup,
+    count: u32,
+}
+
+/// 已上传到显存的图片纹理绑定组。
+struct ImageTexture {
+    bind: wgpu::BindGroup,
 }
 
 /// CPU 侧字形图集：只上传本帧新增区域，窗口连续绘制时后续帧几乎零上传。
@@ -1743,6 +2041,33 @@ fn push_text_glyphs(
     }
 }
 
+/// 图片内容哈希：同一张图被多个节点引用时只上传一次纹理（M13-04）。
+fn image_key(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 取富文本 run 在某个字节偏移上的样式；区间不重叠，线性查找足够。
+fn run_at(runs: &[om_core::TextRun], offset: usize) -> Option<&om_core::TextRun> {
+    runs.iter().find(|run| run.covers(offset))
+}
+
+/// 图标颜色：按预设键给固定配色，未知键用灰色。
+fn icon_color(key: &str) -> [f32; 4] {
+    match key {
+        "star" | "pin" => [0.95, 0.68, 0.12, 1.0],
+        "check" => [0.18, 0.62, 0.32, 1.0],
+        "cross" | "warn" => [0.80, 0.24, 0.20, 1.0],
+        "heart" => [0.85, 0.25, 0.42, 1.0],
+        "idea" | "flag" => [0.24, 0.45, 0.80, 1.0],
+        "clock" | "sun" => [0.90, 0.55, 0.10, 1.0],
+        "mail" => [0.30, 0.42, 0.62, 1.0],
+        _ => [0.42, 0.46, 0.50, 1.0],
+    }
+}
+
 fn create_node_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
@@ -1760,6 +2085,49 @@ fn create_node_pipeline(
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nodes"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_image_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    camera: &wgpu::BindGroupLayout,
+    instances: &wgpu::BindGroupLayout,
+    texture: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("image shader"),
+        source: wgpu::ShaderSource::Wgsl(IMAGE_WGSL.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("image pipeline"),
+        bind_group_layouts: &[Some(camera), Some(texture), Some(instances)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("images"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -1994,6 +2362,44 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let coverage = textureSample(atlas, atlas_sampler, input.uv).a;
   return vec4<f32>(input.color.rgb, input.color.a * coverage);
+}
+"#;
+
+const IMAGE_WGSL: &str = r#"
+struct Camera { scale: vec2<f32>, offset: vec2<f32>, viewport: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> cam: Camera;
+@group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var picture_sampler: sampler;
+struct Instance { rect: vec4<f32>, uv: vec4<f32>, color: vec4<f32> };
+@group(2) @binding(0) var<storage, read> instances: array<Instance>;
+struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+};
+fn to_clip(point: vec2<f32>) -> vec2<f32> {
+  let scaled = (point - cam.offset) * cam.scale;
+  let normalized = scaled / cam.viewport * 2.0 - vec2<f32>(1.0, 1.0);
+  return vec2<f32>(normalized.x, -normalized.y);
+}
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> VertexOutput {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0)
+  );
+  let corner = corners[vertex];
+  let instance = instances[index];
+  var output: VertexOutput;
+  output.position = vec4<f32>(to_clip(instance.rect.xy + corner * instance.rect.zw), 0.0, 1.0);
+  output.uv = instance.uv.xy + corner * instance.uv.zw;
+  output.color = instance.color;
+  return output;
+}
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+  let sample = textureSample(picture, picture_sampler, input.uv);
+  return vec4<f32>(sample.rgb, sample.a * input.color.a);
 }
 "#;
 

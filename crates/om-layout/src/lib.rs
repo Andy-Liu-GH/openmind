@@ -961,6 +961,33 @@ fn measure_node(
     if !topic.markers.is_empty() {
         size.width += topic.markers.len() as f32 * MARKER_SLOT;
     }
+    // 图标与附件标记同样占竖带（M13-01/04）
+    if !topic.icons.is_empty() {
+        size.width += topic.icons.len() as f32 * ICON_SLOT;
+    }
+    if !topic.attachments.is_empty() {
+        size.width += ATTACH_SLOT;
+    }
+    // 公式（M13-03）在标题下方占一行，宽度按转换成 Unicode 后的文本量
+    if let Some(formula) = topic.formula.as_deref() {
+        let display = om_core::formula_display(formula);
+        if !display.is_empty() {
+            let measured = measure.measure(&display, config.max_text_width);
+            size.width = size
+                .width
+                .max(measured.width + config.horizontal_padding * 2.0);
+            size.height += measured.height + FORMULA_GAP;
+        }
+    }
+    // 图片（M13-04）按像素比例缩到最大展示尺寸后单独占一块
+    if let Some(image) = topic.image.as_ref() {
+        if let Some([width, height]) = image.display_size(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT) {
+            size.width = size
+                .width
+                .max(width + config.horizontal_padding * 2.0);
+            size.height += height + IMAGE_GAP;
+        }
+    }
     // 备注与超链接用小图标提示，同样预留位置
     if !topic.notes.is_empty() {
         size.width += NOTE_ICON_SLOT;
@@ -986,6 +1013,19 @@ pub const MARKER_SLOT: f32 = 16.0;
 pub const NOTE_ICON_SLOT: f32 = 14.0;
 /// 超链接图标的预留宽度。
 pub const LINK_ICON_SLOT: f32 = 12.0;
+/// 每个节点图标占的宽度（M13-01）。
+pub const ICON_SLOT: f32 = 18.0;
+/// 附件回形针占的宽度（M13-04）。
+pub const ATTACH_SLOT: f32 = 14.0;
+/// 图片在画布上的最大显示尺寸（M13-04），按原始比例缩进来。
+pub const IMAGE_MAX_WIDTH: f32 = 220.0;
+pub const IMAGE_MAX_HEIGHT: f32 = 160.0;
+/// 公式行与标题之间的间距。
+pub const FORMULA_GAP: f32 = 2.0;
+/// 图片与上方内容之间的间距。
+pub const IMAGE_GAP: f32 = 6.0;
+/// 节点内文字块的顶部留白（公式/图片按它往下排），渲染层复用同一常量。
+pub const CONTENT_TOP_PADDING: f32 = 10.0;
 
 fn measure_text_node(
     measure: &mut impl TextMeasure,

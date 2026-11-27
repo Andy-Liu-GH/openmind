@@ -24,6 +24,8 @@ pub struct PositionedGlyph {
     pub cache_key: CacheKey,
     pub x: i32,
     pub y: i32,
+    /// 该字形在原文本里的起始字节偏移；渲染层据此查富文本 run 的样式（M13-02）。
+    pub start: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +43,8 @@ pub struct RasterGlyph {
     pub width: u32,
     pub height: u32,
     pub alpha: Vec<u8>,
+    /// 原文本字节偏移，渲染层用来匹配富文本样式。
+    pub start: usize,
 }
 
 pub struct TextEngine {
@@ -127,6 +131,7 @@ impl TextEngine {
                     cache_key: physical.cache_key,
                     x: physical.x,
                     y: physical.y,
+                    start: glyph.start,
                 });
             }
         }
@@ -165,6 +170,7 @@ impl TextEngine {
                     width: image.placement.width,
                     height: image.placement.height,
                     alpha,
+                    start: glyph.start,
                 })
             })
             .collect()
