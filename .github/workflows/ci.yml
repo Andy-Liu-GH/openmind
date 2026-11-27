@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows 门禁（fmt / clippy / test / release / smoke）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（警告即错误）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元与集成测试
+        run: cargo test --workspace
+
+      - name: 构建 Release
+        run: cargo build --release -p om-app
+
+      - name: 离屏冒烟与导出
+        run: ./target/release/om-app.exe --smoke --output-dir target/ci-smoke
+
+      - name: 上传冒烟产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-output
+          path: target/ci-smoke
+          if-no-files-found: warn

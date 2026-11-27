@@ -461,6 +461,8 @@ struct Shell {
     shortcuts_path: PathBuf,
     shortcuts_open: bool,
     shortcut_recording: Option<ShortcutAction>,
+    /// 正在连续输入的节点；布局提交编辑后靠它把后续字符接在已有标题后面
+    typing_topic: Option<TopicId>,
 }
 
 /// 演示状态：已展开的节点顺序、当前进度、进入前的显示开关（退出时恢复）。
@@ -638,7 +640,7 @@ impl Shell {
                 let _ = recent.clear();
             }
         }
-        Self {
+        let shell = Self {
             state: None,
             initial,
             recent,
@@ -678,7 +680,9 @@ impl Shell {
             shortcuts: Shortcuts::load(&config_directory().join("shortcuts.json")),
             shortcuts_open: false,
             shortcut_recording: None,
-        }
+            typing_topic: None,
+        };
+        shell
     }
 }
 
@@ -1000,6 +1004,7 @@ impl Shell {
     fn dispatch_shortcut(&mut self, action: ShortcutAction) {
         match action {
             ShortcutAction::Rename => {
+                self.typing_topic = None;
                 if let Some(state) = self.state.as_mut() {
                     state.app.begin_edit();
                 }
@@ -1050,9 +1055,16 @@ impl Shell {
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        if let Err(error) = state.app.handle_key(key) {
+        if let Err(error) = state.app.handle_key(key.clone()) {
             eprintln!("按键处理失败: {error}");
             return;
+        }
+        // 只有继续删改文字时保持「连续输入」会话，其余按键都结束这一轮
+        if !matches!(
+            key,
+            Key::Backspace | Key::Delete | Key::ArrowLeft | Key::ArrowRight
+        ) {
+            self.typing_topic = None;
         }
         self.rebuild_layout();
         self.update_ime_area();
@@ -1066,10 +1078,16 @@ impl Shell {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        // 布局每帧都会提交编辑并结束编辑态；同一节点的连续字符要接着已有标题写，
+        // 否则每个字符都会从空标题重新开始（中文逐字输入/逐键输入都会中招）
+        if !state.app.is_editing() && self.typing_topic == Some(state.app.selected()) {
+            state.app.begin_edit();
+        }
         if let Err(error) = state.app.input_text(text) {
             eprintln!("输入失败: {error}");
             return;
         }
+        self.typing_topic = Some(state.app.selected());
         self.rebuild_layout();
         self.update_ime_area();
         self.request_redraw();
@@ -2765,14 +2783,17 @@ impl ApplicationHandler<UserEvent> for Shell {
         let mut consumed = false;
         if let Some(state) = self.state.as_mut() {
             // 有 egui 输入框获得焦点（弹窗里的文本框）时，键盘与 IME 交给 egui，
-            // 否则汉字和按键会同时落进节点标题
+            // 否则汉字和按键会同时落进节点标题。
+            // RedrawRequested 不转发给 egui：它返回的 repaint 会让我们在重绘里再
+            // 请求一次重绘，形成空闲时的重绘死循环（实测能稳定烧 10%+ CPU）。
             let egui_typing = state.egui_ctx.egui_wants_keyboard_input();
-            if egui_typing
-                || !matches!(
-                    &event,
-                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-                )
-            {
+            let forward_to_egui = !matches!(
+                &event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::RedrawRequested
+            );
+            if egui_typing || forward_to_egui {
                 let response = state.egui_winit.on_window_event(&state.window, &event);
                 consumed = response.consumed;
                 if response.repaint {
@@ -3039,9 +3060,15 @@ impl ApplicationHandler<UserEvent> for Shell {
             event_loop.exit();
             return;
         }
-        // 空闲时只等到下一次自动保存，不做连续重绘
+        // 空闲时等到下一次自动保存；到点后补一次重绘，让自动保存真正执行并把
+        // 截止时间往后推，避免 WaitUntil 拿到一个已过期的时间而空转
         if let Some(state) = self.state.as_ref() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_autosave));
+            if Instant::now() >= state.next_autosave {
+                state.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_autosave));
+            }
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -5134,5 +5161,95 @@ mod tests {
         assert!(!label.dirty);
         app.mark_dirty();
         assert!(TabLabel::of(&app).dirty);
+    }
+
+    #[test]
+    fn high_dpi_scales_chrome_and_shrinks_fit_zoom() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 500.0,
+        };
+        let viewport = [1600.0, 1000.0];
+        let at_1x = fit_view(bounds, viewport, 1.0, true);
+        let at_2x = fit_view(bounds, viewport, 2.0, true);
+        // 2x 下侧栏与菜单栏占用的物理像素翻倍，可用画布更小，内容只能缩得更小
+        assert!(
+            at_2x.zoom < at_1x.zoom,
+            "2x 应比 1x 缩得更小: {} vs {}",
+            at_2x.zoom,
+            at_1x.zoom
+        );
+        // 隐藏侧栏后可用宽度变大，同一缩放下能放得更大
+        let without_sidebar = fit_view(bounds, viewport, 2.0, false);
+        assert!(without_sidebar.zoom > at_2x.zoom);
+        // 缩放比保持有限且为正，避免高 DPI 下出现零/负缩放
+        assert!(at_2x.zoom.is_finite() && at_2x.zoom > 0.0);
+    }
+
+    #[test]
+    fn run_style_splits_overlapping_range() {
+        let base = vec![
+            TextRun {
+                start: 0,
+                end: 6,
+                bold: true,
+                color: None,
+            },
+            TextRun {
+                start: 10,
+                end: 16,
+                bold: false,
+                color: Some("#c0392b".to_owned()),
+            },
+        ];
+        // 在 3..12 上刷蓝色：左边加粗段被切成 0..3，右边红字段被切成 12..16
+        let runs = apply_run_style(&base, 3, 12, false, Some("#1f4e9c".to_owned()));
+        assert_eq!(
+            runs,
+            vec![
+                TextRun {
+                    start: 0,
+                    end: 3,
+                    bold: true,
+                    color: None
+                },
+                TextRun {
+                    start: 12,
+                    end: 16,
+                    bold: false,
+                    color: Some("#c0392b".to_owned())
+                },
+                TextRun {
+                    start: 3,
+                    end: 12,
+                    bold: false,
+                    color: Some("#1f4e9c".to_owned())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_style_clears_range_without_adding_run() {
+        let base = vec![TextRun {
+            start: 0,
+            end: 4,
+            bold: true,
+            color: None,
+        }];
+        // 取消加粗 + 不选颜色 = 清除该段样式，而不是写入一条空样式
+        let runs = apply_run_style(&base, 0, 4, false, None);
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn char_index_maps_to_utf8_boundaries() {
+        let text = "中文abc";
+        assert_eq!(char_to_byte(text, 0), 0);
+        assert_eq!(char_to_byte(text, 2), 6);
+        assert_eq!(char_to_byte(text, 5), text.len());
+        assert_eq!(char_to_byte(text, 99), text.len());
     }
 }

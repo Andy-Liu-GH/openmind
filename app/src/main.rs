@@ -3,7 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use om_app::{Key, MindMapApp};
-use om_core::CoreError;
+use om_core::{CoreError, DocumentEditor};
 use om_render::{RenderOptions, Renderer};
 use om_text::spawn_system_font_loader;
 use serde_json::json;
@@ -70,6 +70,18 @@ fn main() {
     if arguments.iter().any(|argument| argument == "--smoke") {
         if let Err(error) = run() {
             eprintln!("B1 smoke 失败: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // 大文档压测：构建 N 个节点并测量布局/渲染/存取耗时，只在显式传参时运行
+    if let Some(position) = arguments.iter().position(|argument| argument == "--stress") {
+        let nodes = arguments
+            .get(position + 1)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(20_000);
+        if let Err(error) = stress(nodes) {
+            eprintln!("压测失败: {error}");
             std::process::exit(1);
         }
         return;
@@ -291,18 +303,33 @@ fn launch_window(initial: Option<PathBuf>) {
 /// 实例名已被占用：窗口就绪就转发请求，正在启动就稍等，
 /// 无窗口或长时间无响应则接管并自己开窗，避免「双击没反应」。
 fn wait_for_existing_instance(initial: Option<PathBuf>) {
-    use om_platform::single_instance::{forward_open_request, ForwardOutcome, Instance};
+    use om_platform::single_instance::{
+        forward_open_request_detailed, has_visible_window_with_title_containing,
+        process_has_visible_window, ForwardOutcome, Instance,
+    };
     om_platform::logging::log("实例名已被占用，尝试把打开请求转交给已有窗口");
     let deadline = Instant::now() + FORWARD_TIMEOUT;
     loop {
-        match forward_open_request(INSTANCE_NAME, initial.as_deref()) {
-            Ok(ForwardOutcome::Delivered) => {
+        match forward_open_request_detailed(INSTANCE_NAME, initial.as_deref()) {
+            Ok((ForwardOutcome::Delivered, peer)) => {
+                // 对端回了「就绪」但实际没有可见窗口（窗口已销毁、只剩监听线程）：
+                // 不能再把启动请求交给它，直接开一个独立窗口。
+                // 旧版回执没有 PID 时，用「本机是否存在 OpenMind 窗口」兜底判断。
+                let windowless = match peer {
+                    Some(pid) => !process_has_visible_window(pid),
+                    None => !has_visible_window_with_title_containing("— OpenMind"),
+                };
+                if windowless {
+                    om_platform::logging::log("对端无可见窗口，按独立窗口启动");
+                    run_window(initial, None);
+                    return;
+                }
                 om_platform::logging::log("请求已转交给正在运行的窗口，本进程退出");
                 println!("已转交给正在运行的 OpenMind 窗口");
                 return;
             }
-            Ok(ForwardOutcome::Pending) => {}
-            Ok(ForwardOutcome::Absent) | Err(_) => {
+            Ok((ForwardOutcome::Pending, _)) => {}
+            Ok((ForwardOutcome::Absent, _)) | Err(_) => {
                 // 旧实例已失效或根本没在监听：尝试重新拿到实例名
                 if let Ok(Some(instance)) =
                     Instance::acquire_with_takeover(INSTANCE_NAME, STALE_INSTANCE)
@@ -334,6 +361,105 @@ fn run_window(initial: Option<PathBuf>, instance: Option<om_platform::single_ins
         eprintln!("窗口模式失败: {error}");
         std::process::exit(1);
     }
+}
+
+/// 大文档压测（M13-07）：构建 N 节点文档，测量布局、GPU 渲染、存盘与读取耗时。
+///
+/// 只在 `--stress [节点数]` 时运行，默认 2 万节点；结果以 JSON 打到 stdout，
+/// 便于和 CI/交付说明里的数据对齐。
+fn stress(nodes: usize) -> Result<(), Box<dyn Error>> {
+    let nodes = nodes.max(2);
+    let branches = 200usize.min(nodes - 1);
+    let per_branch = (nodes - 1) / branches;
+
+    let build_start = Instant::now();
+    let mut editor = DocumentEditor::new("压测根节点");
+    let root = editor.document().root();
+    let mut made = 1usize;
+    for branch in 0..branches {
+        if made >= nodes {
+            break;
+        }
+        let branch_id = editor.insert_topic(root, format!("分支 {branch}"))?;
+        made += 1;
+        for leaf in 0..per_branch {
+            if made >= nodes {
+                break;
+            }
+            editor.insert_topic(branch_id, format!("子节点 {branch}-{leaf} 的中文标题"))?;
+            made += 1;
+        }
+    }
+    let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    let document = editor.document().clone();
+    let topic_count = document.topic_count();
+
+    let mut app = MindMapApp::from_document(document.clone());
+    let layout_start = Instant::now();
+    let layout = app.layout()?;
+    let layout_ms = layout_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut renderer = Renderer::new()?;
+    let render_start = Instant::now();
+    let output = renderer.render(
+        &document,
+        &layout,
+        app.text_mut(),
+        RenderOptions {
+            layout: om_layout::LayoutConfig::default(),
+            selected: None,
+            width: 1600,
+            height: 1000,
+            view: None,
+            preedit: None,
+            highlight: None,
+            selection_box: None,
+            transparent: false,
+            scale: 1.0,
+            theme: om_render::Theme::default(),
+        },
+    )?;
+    let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+
+    let directory = std::env::temp_dir().join("openmind-stress");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("stress-{nodes}.omind"));
+    let save_start = Instant::now();
+    let report = om_io::save_document(&path, &document)?;
+    let save_ms = save_start.elapsed().as_secs_f64() * 1000.0;
+    let load_start = Instant::now();
+    let loaded = om_io::load_document(&path)?;
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    let round_trip = loaded.document.topic_count() == topic_count;
+    let _ = std::fs::remove_file(&path);
+
+    let report = json!({
+        "schema": "openmind.stress.v1",
+        "requested_nodes": nodes,
+        "topic_count": topic_count,
+        "build_ms": build_ms,
+        "layout_ms": layout_ms,
+        "render_ms": render_ms,
+        "render_internal_ms": output.stats.total_ms,
+        "glyph_count": output.stats.glyph_instance_count,
+        "image_instance_count": output.stats.image_instance_count,
+        "node_instance_count": output.stats.visible_node_count,
+        "edge_vertex_count": output.stats.edge_vertex_count,
+        "bounds": [layout.bounds.x, layout.bounds.y, layout.bounds.width, layout.bounds.height],
+        "file_bytes": report.bytes,
+        "save_ms": save_ms,
+        "load_ms": load_ms,
+        "round_trip": round_trip,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    println!(
+        "压测: {} 节点，布局 {layout_ms:.1} ms，渲染 {render_ms:.1} ms，保存 {save_ms:.1} ms，读取 {load_ms:.1} ms",
+        topic_count
+    );
+    if !round_trip {
+        return Err("存盘往返节点数不一致".into());
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), Box<dyn Error>> {

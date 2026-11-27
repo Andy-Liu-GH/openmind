@@ -1204,10 +1204,41 @@ impl Renderer {
         let mut edges = Vec::new();
         for edge in &layout.edges {
             let start = edge.start;
-            if start[0] > visible_world.right() && edge.end[0] > visible_world.right() {
+            let geometry = edge.geometry();
+            // 端点包围盒完全在视口外就跳过：纵向长文档里绝大多数连线都不可见，
+            // 不裁剪会把几十万条线段都塞进 GPU（2 万节点压测里是主要耗时来源）
+            let (mut min_x, mut max_x) = (start[0], start[0]);
+            let (mut min_y, mut max_y) = (start[1], start[1]);
+            let mut grow = |point: [f32; 2]| {
+                min_x = min_x.min(point[0]);
+                max_x = max_x.max(point[0]);
+                min_y = min_y.min(point[1]);
+                max_y = max_y.max(point[1]);
+            };
+            match &geometry {
+                om_layout::EdgeGeometry::Cubic {
+                    control_1,
+                    control_2,
+                    end,
+                } => {
+                    grow(*control_1);
+                    grow(*control_2);
+                    grow(*end);
+                }
+                om_layout::EdgeGeometry::Polyline(points) => {
+                    for point in points {
+                        grow(*point);
+                    }
+                }
+            }
+            if max_x < visible_world.x
+                || min_x > visible_world.right()
+                || max_y < visible_world.y
+                || min_y > visible_world.bottom()
+            {
                 continue;
             }
-            match edge.geometry() {
+            match geometry {
                 om_layout::EdgeGeometry::Cubic {
                     control_1,
                     control_2,
