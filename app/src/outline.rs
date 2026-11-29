@@ -10,13 +10,15 @@ use std::collections::HashSet;
 
 /// 侧栏宽度（逻辑像素），窗口层据此把画布内容居中到右侧剩余区域。
 pub const SIDEBAR_WIDTH: f32 = 286.0;
-const ROW_HEIGHT: f32 = 24.0;
-const INDENT: f32 = 14.0;
-const SELECTED_FILL: Color32 = Color32::from_rgb(208, 226, 244);
-const HOVER_FILL: Color32 = Color32::from_rgb(232, 236, 230);
-const TEXT_COLOR: Color32 = Color32::from_rgb(38, 48, 44);
-const MUTED_COLOR: Color32 = Color32::from_rgb(126, 138, 130);
-const ARROW_COLOR: Color32 = Color32::from_rgb(96, 108, 102);
+const ROW_HEIGHT: f32 = 27.0;
+const INDENT: f32 = 15.0;
+const SELECTED_FILL: Color32 = Color32::from_rgb(227, 239, 231);
+const HOVER_FILL: Color32 = Color32::from_rgb(240, 245, 238);
+const TEXT_COLOR: Color32 = crate::ui_theme::TEXT;
+const MUTED_COLOR: Color32 = crate::ui_theme::MUTED;
+const ARROW_COLOR: Color32 = Color32::from_rgb(96, 116, 103);
+const ACCENT_COLOR: Color32 = crate::ui_theme::ACCENT;
+const GUIDE_COLOR: Color32 = Color32::from_rgb(228, 235, 226);
 
 #[derive(Default)]
 pub struct OutlineState {
@@ -73,17 +75,25 @@ pub fn show(ui: &mut Ui, app: &MindMapApp, state: &mut OutlineState) -> Vec<Outl
 
     let mut actions = Vec::new();
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        ui.label(RichText::new("大纲").strong().size(14.0));
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("大纲")
+                .strong()
+                .size(14.0)
+                .color(crate::ui_theme::TEXT),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(12.0);
-            ui.weak(RichText::new(format!("{} 节点", document.topic_count())).size(12.0));
+            ui.label(
+                RichText::new(format!("{} 节点", document.topic_count()))
+                    .size(11.5)
+                    .color(MUTED_COLOR),
+            );
         });
     });
-    ui.add_space(6.0);
-    ui.separator();
+    ui.add_space(10.0);
 
     let rows = flatten(document);
     let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
@@ -103,20 +113,51 @@ pub fn show(ui: &mut Ui, app: &MindMapApp, state: &mut OutlineState) -> Vec<Outl
                 ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
             let is_selected = selected_set.contains(&row.id);
             if is_selected {
-                ui.painter().rect_filled(rect, 4.0, SELECTED_FILL);
+                ui.painter()
+                    .rect_filled(rect.shrink2(vec2(4.0, 1.0)), 6.0, SELECTED_FILL);
+                ui.painter().vline(
+                    rect.left() + 4.5,
+                    rect.y_range().shrink(3.0),
+                    egui::Stroke::new(2.5, ACCENT_COLOR),
+                );
             } else if response.hovered() {
-                ui.painter().rect_filled(rect, 4.0, HOVER_FILL);
+                ui.painter()
+                    .rect_filled(rect.shrink2(vec2(4.0, 1.0)), 6.0, HOVER_FILL);
             }
 
-            let arrow_left = rect.left() + 6.0 + row.depth as f32 * INDENT;
+            let arrow_left = rect.left() + 10.0 + row.depth as f32 * INDENT;
+            // 层级引导线：每个缩进层级一条浅竖线，深树也能一眼看出归属
+            for level in 0..row.depth {
+                let x = rect.left() + 17.0 + level as f32 * INDENT;
+                ui.painter()
+                    .vline(x, rect.y_range(), egui::Stroke::new(1.0, GUIDE_COLOR));
+            }
             if row.has_children {
-                let arrow = if row.collapsed { "▸" } else { "▾" };
-                ui.painter().text(
-                    pos2(arrow_left + 7.0, rect.center().y),
-                    Align2::CENTER_CENTER,
-                    arrow,
-                    FontId::proportional(11.0),
+                // 展开/折叠三角用绘制的图形（字体里缺 ▸▾ 时会变成方框）
+                let (cx, cy) = (arrow_left + 7.0, rect.center().y);
+                let points = if row.collapsed {
+                    vec![
+                        pos2(cx - 2.5, cy - 4.0),
+                        pos2(cx + 4.0, cy),
+                        pos2(cx - 2.5, cy + 4.0),
+                    ]
+                } else {
+                    vec![
+                        pos2(cx - 4.0, cy - 2.5),
+                        pos2(cx + 4.0, cy - 2.5),
+                        pos2(cx, cy + 3.5),
+                    ]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    points,
                     ARROW_COLOR,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                ui.painter().circle_filled(
+                    pos2(arrow_left + 7.0, rect.center().y),
+                    2.2,
+                    Color32::from_rgb(176, 190, 178),
                 );
             }
 
@@ -129,7 +170,7 @@ pub fn show(ui: &mut Ui, app: &MindMapApp, state: &mut OutlineState) -> Vec<Outl
                 pos2(arrow_left + 18.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
-                FontId::proportional(13.0),
+                FontId::proportional(12.5),
                 color,
             );
 
@@ -148,6 +189,14 @@ pub fn show(ui: &mut Ui, app: &MindMapApp, state: &mut OutlineState) -> Vec<Outl
             }
         }
     });
+
+    // 侧栏右缘一条细线，和画布分开
+    let panel = ui.max_rect();
+    ui.painter().vline(
+        panel.right() - 0.5,
+        panel.y_range(),
+        egui::Stroke::new(1.0, crate::ui_theme::BORDER),
+    );
 
     actions
 }

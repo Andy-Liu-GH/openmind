@@ -32,11 +32,13 @@ const AUTOSAVE_KEY_UNTITLED: &str = "untitled";
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const MIN_WINDOW_SIZE: u32 = 64;
 /// 顶部菜单栏高度（逻辑像素），相机居中时要把这块从可用区域里扣掉。
-const MENU_HEIGHT: f32 = 26.0;
-/// 菜单栏下方标签条高度（逻辑像素）。
-const TAB_HEIGHT: f32 = 24.0;
-/// 菜单栏 + 标签条合计占用的高度，画布居中和命中测试都按它扣。
-const CHROME_HEIGHT: f32 = MENU_HEIGHT + TAB_HEIGHT;
+const MENU_HEIGHT: f32 = 34.0;
+/// 菜单栏下方工具条高度（逻辑像素）。
+const TOOLBAR_HEIGHT: f32 = 42.0;
+/// 工具条下方标签条高度（逻辑像素）。
+const TAB_HEIGHT: f32 = 30.0;
+/// 外壳（菜单栏 + 工具条 + 标签条）合计占用的高度，画布居中和命中测试都按它扣。
+const CHROME_HEIGHT: f32 = MENU_HEIGHT + TOOLBAR_HEIGHT + TAB_HEIGHT;
 /// 窗口位置与大小记忆（逻辑上属于系统集成，不参与文档格式）。
 const MIN_RESTORED_WIDTH: u32 = 640;
 const MIN_RESTORED_HEIGHT: u32 = 480;
@@ -371,9 +373,8 @@ fn create_egui(
     device: &wgpu::Device,
 ) -> (egui::Context, egui_winit::State, egui_wgpu::Renderer) {
     let ctx = egui::Context::default();
-    ctx.set_visuals(egui::Visuals::light());
-    // 窗口按事件重绘，没有持续帧循环；保留动画会让菜单/弹窗停在半透明的首帧。
-    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    // 统一外壳视觉：配色、字号、圆角、悬停都在 ui_theme 里（不做输入路由改动）。
+    crate::ui_theme::apply(&ctx);
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "openmind_font".to_owned(),
@@ -511,6 +512,8 @@ struct RichTextEditor {
 /// 公式弹窗：源码实时预览 Unicode 近似排版。
 #[derive(Clone)]
 struct FormulaEditor {
+    /// 公式所属节点：应用时用于回写该节点的公式属性。
+    #[allow(dead_code)]
     topic: TopicId,
     source: String,
 }
@@ -640,7 +643,7 @@ impl Shell {
                 let _ = recent.clear();
             }
         }
-        let shell = Self {
+        Self {
             state: None,
             initial,
             recent,
@@ -681,8 +684,7 @@ impl Shell {
             shortcuts_open: false,
             shortcut_recording: None,
             typing_topic: None,
-        };
-        shell
+        }
     }
 }
 
@@ -1307,17 +1309,20 @@ impl Shell {
         let mut shortcut_actions = Vec::new();
         let mut shortcuts_still_open = shortcuts_open;
         let panel_frame = egui::Frame::new()
-            .fill(egui::Color32::from_rgb(243, 246, 241))
-            .stroke(egui::Stroke::new(
-                1.0,
-                egui::Color32::from_rgb(208, 216, 208),
-            ));
+            .fill(crate::ui_theme::CHROME_BG)
+            .stroke(egui::Stroke::NONE)
+            .inner_margin(egui::Margin::symmetric(0, 0));
         let menu_frame = egui::Frame::new()
-            .fill(egui::Color32::from_rgb(236, 240, 234))
-            .inner_margin(egui::Margin::symmetric(6, 2));
+            .fill(crate::ui_theme::CHROME_BG)
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        let toolbar_frame = egui::Frame::new()
+            .fill(crate::ui_theme::BAR_BG)
+            .inner_margin(egui::Margin::symmetric(8, 0));
         let tab_frame = egui::Frame::new()
-            .fill(egui::Color32::from_rgb(226, 232, 225))
-            .inner_margin(egui::Margin::symmetric(6, 1));
+            .fill(crate::ui_theme::CHROME_BG)
+            .inner_margin(egui::Margin::symmetric(8, 0));
+        let zoom_percent = (view.zoom * 100.0).round() as i32;
+        let node_count = stats.nodes;
         let mut full_output = ctx.run_ui(raw_input, |ui| {
             if !presenting {
                 egui::Panel::top("menubar")
@@ -1341,12 +1346,21 @@ impl Shell {
                             attachment_count,
                             self.export_scope,
                         );
+                        hairline_bottom(ui);
+                    });
+                egui::Panel::top("toolbar")
+                    .exact_size(TOOLBAR_HEIGHT)
+                    .frame(toolbar_frame)
+                    .show(ui, |ui| {
+                        menu_actions.extend(tool_bar(ui, node_count, zoom_percent));
+                        hairline_bottom(ui);
                     });
                 egui::Panel::top("tabbar")
                     .exact_size(TAB_HEIGHT)
                     .frame(tab_frame)
                     .show(ui, |ui| {
                         tab_actions = tab_bar(ui, &tab_labels, active_tab);
+                        hairline_bottom(ui);
                     });
             }
             if outline_visible && !presenting {
@@ -1395,7 +1409,7 @@ impl Shell {
                         ui.label("内置字体：Noto Sans SC（SIL Open Font License 1.1）");
                         ui.weak("插件/依赖许可详见安装目录 licenses 文件夹");
                         ui.add_space(6.0);
-                        if ui.button("关闭").clicked() {
+                        if crate::ui_theme::secondary_button(ui, "关闭") {
                             close_about = true;
                         }
                     });
@@ -1410,10 +1424,10 @@ impl Shell {
                         ui.add(egui::TextEdit::singleline(&mut editor.text).desired_width(260.0));
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui.button("应用").clicked() {
+                            if crate::ui_theme::primary_button(ui, "应用") {
                                 element_apply = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if crate::ui_theme::secondary_button(ui, "取消") {
                                 element_cancel = true;
                             }
                         });
@@ -1455,10 +1469,10 @@ impl Shell {
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("应用").clicked() {
+                            if crate::ui_theme::primary_button(ui, "应用") {
                                 node_meta_apply = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if crate::ui_theme::secondary_button(ui, "取消") {
                                 node_meta_cancel = true;
                             }
                         });
@@ -1513,10 +1527,10 @@ impl Shell {
                         });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("应用").clicked() {
+                            if crate::ui_theme::primary_button(ui, "应用") {
                                 rich_text_apply = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if crate::ui_theme::secondary_button(ui, "取消") {
                                 rich_text_cancel = true;
                             }
                         });
@@ -1543,10 +1557,10 @@ impl Shell {
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("应用").clicked() {
+                            if crate::ui_theme::primary_button(ui, "应用") {
                                 formula_apply = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if crate::ui_theme::secondary_button(ui, "取消") {
                                 formula_cancel = true;
                             }
                         });
@@ -1598,7 +1612,7 @@ impl Shell {
                             if ui.button("全部恢复默认").clicked() {
                                 shortcut_actions.push(MenuAction::ResetAllShortcuts);
                             }
-                            if ui.button("关闭").clicked() {
+                            if crate::ui_theme::secondary_button(ui, "关闭") {
                                 close_clicked = true;
                             }
                         });
@@ -4156,15 +4170,11 @@ fn show_minimap(
                 rect.bottom() * points,
             ]);
             let painter = ui.painter().with_clip_rect(rect);
-            painter.rect_filled(
-                rect,
-                6.0,
-                egui::Color32::from_rgba_unmultiplied(250, 252, 249, 238),
-            );
+            painter.rect_filled(rect, 6.0, crate::ui_theme::SURFACE);
             painter.rect_stroke(
                 rect,
                 6.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(198, 208, 200)),
+                egui::Stroke::new(1.0, crate::ui_theme::BORDER_STRONG),
                 egui::StrokeKind::Inside,
             );
             let area = Rect {
@@ -4236,35 +4246,239 @@ fn show_minimap(
 
 /// 文件/编辑/视图/帮助 四组菜单；快捷键与键盘路由保持一致。
 /// 标签条：每个标签显示文件名与脏标记，右侧「+」新建，点「×」关闭。
+/// 顶部栏底部的一条 1px 分隔线（外壳统一用细线分区，不用整框描边）。
+fn hairline_bottom(ui: &mut egui::Ui) {
+    let rect = ui.max_rect();
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(1.0, crate::ui_theme::BORDER),
+    );
+}
+
+/// 工具条按钮：自带悬停底色，宽度随文字自适应。
+fn tool_button(ui: &mut egui::Ui, label: &str, hint: &str) -> bool {
+    let color = crate::ui_theme::TEXT;
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), color);
+    let desired = egui::vec2(galley.size().x + 18.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let clicked = response.clicked();
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 6.0, egui::Color32::from_rgb(230, 238, 229));
+    }
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, color);
+    response.on_hover_text(hint);
+    clicked
+}
+
+/// 工具条里的分组竖线。
+fn tool_separator(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(13.0, 26.0), egui::Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range().shrink(5.0),
+        egui::Stroke::new(1.0, crate::ui_theme::BORDER_STRONG),
+    );
+}
+
+/// 工具条：把菜单里最常用的动作做成一眼可见的按钮，右侧是节点数与缩放。
+fn tool_bar(ui: &mut egui::Ui, node_count: usize, zoom_percent: i32) -> Vec<MenuAction> {
+    let mut actions = Vec::new();
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if tool_button(ui, "新建", "新建标签（Ctrl+N）") {
+            actions.push(MenuAction::File(FileCommand::New));
+        }
+        if tool_button(ui, "打开", "打开 .omind 文档（Ctrl+O）") {
+            actions.push(MenuAction::File(FileCommand::Open));
+        }
+        if tool_button(ui, "保存", "保存当前文档（Ctrl+S）") {
+            actions.push(MenuAction::File(FileCommand::Save));
+        }
+        tool_separator(ui);
+        if tool_button(ui, "子节点", "为选中节点新建子节点（Tab）") {
+            actions.push(MenuAction::Key(Key::Tab));
+        }
+        if tool_button(ui, "同级", "在选中节点后新建同级节点（Enter）") {
+            actions.push(MenuAction::Key(Key::Enter));
+        }
+        if tool_button(ui, "重命名", "就地编辑节点标题（F2 / 双击）") {
+            actions.push(MenuAction::Edit);
+        }
+        if tool_button(ui, "删除", "删除选中节点（Delete）") {
+            actions.push(MenuAction::Key(Key::Delete));
+        }
+        tool_separator(ui);
+        if tool_button(ui, "撤销", "撤销上一步（Ctrl+Z）") {
+            actions.push(MenuAction::Key(Key::Undo));
+        }
+        if tool_button(ui, "重做", "重做（Ctrl+Y）") {
+            actions.push(MenuAction::Key(Key::Redo));
+        }
+        tool_separator(ui);
+        if tool_button(ui, "折叠", "折叠/展开选中节点（空格）") {
+            actions.push(MenuAction::Key(Key::ToggleCollapse));
+        }
+        if tool_button(ui, "适应窗口", "整图缩放到窗口") {
+            actions.push(MenuAction::Fit);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let muted = egui::RichText::new(format!("节点 {node_count}"))
+                .size(11.5)
+                .color(crate::ui_theme::MUTED);
+            ui.label(muted);
+            ui.add_space(6.0);
+            if tool_button(ui, "＋", "放大（滚轮 / Ctrl+=）") {
+                actions.push(MenuAction::ZoomIn);
+            }
+            let zoom = egui::RichText::new(format!("{zoom_percent}%"))
+                .size(11.5)
+                .color(crate::ui_theme::MUTED);
+            ui.label(zoom);
+            if tool_button(ui, "－", "缩小（滚轮 / Ctrl+-）") {
+                actions.push(MenuAction::ZoomOut);
+            }
+        });
+    });
+    actions
+}
+
 fn tab_bar(ui: &mut egui::Ui, labels: &[TabLabel], active: usize) -> Vec<TabAction> {
     let mut actions = Vec::new();
-    ui.horizontal(|ui| {
+    ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (index, label) in labels.iter().enumerate() {
+            let is_active = index == active;
             let title = if label.dirty {
-                format!("{} *", label.name)
+                format!("{} ●", label.name)
             } else {
                 label.name.clone()
             };
-            if ui.selectable_label(index == active, title).clicked() {
-                actions.push(TabAction::Activate(index));
+            let title = fit_tab_title(ui, &title, TAB_MAX_TEXT);
+            let galley = ui.painter().layout_no_wrap(
+                title,
+                egui::FontId::proportional(12.5),
+                crate::ui_theme::TEXT,
+            );
+            let close_width = 18.0;
+            let desired = egui::vec2(
+                (galley.size().x + 16.0 + 8.0 + close_width).max(TAB_MIN_WIDTH),
+                TAB_HEIGHT - 5.0,
+            );
+            let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+            let fill = if is_active {
+                crate::ui_theme::SURFACE
+            } else if response.hovered() {
+                egui::Color32::from_rgb(240, 244, 238)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            if fill != egui::Color32::TRANSPARENT {
+                ui.painter().rect(
+                    rect,
+                    7.0,
+                    fill,
+                    if is_active {
+                        egui::Stroke::new(1.0, crate::ui_theme::BORDER)
+                    } else {
+                        egui::Stroke::NONE
+                    },
+                    egui::StrokeKind::Inside,
+                );
             }
-            let close = ui
-                .add(egui::Button::new("×").small().frame(false))
-                .on_hover_text("关闭标签");
-            if close.clicked() {
-                actions.push(TabAction::Close(index));
+            if is_active {
+                ui.painter().hline(
+                    egui::Rangef::new(rect.left() + 8.0, rect.right() - 8.0),
+                    rect.bottom() - 1.0,
+                    egui::Stroke::new(2.0, crate::ui_theme::ACCENT),
+                );
             }
+            let text_color = if is_active {
+                crate::ui_theme::TEXT
+            } else {
+                crate::ui_theme::MUTED
+            };
+            ui.painter().galley(
+                egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                text_color,
+            );
+            // 关闭按钮：只在悬停时显形，避免一排 × 抢视线
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - close_width * 0.5 - 2.0, rect.center().y),
+                egui::vec2(close_width, close_width),
+            );
+            let hot = response.hover_pos().is_some_and(|p| close_rect.contains(p));
+            if hot || is_active {
+                ui.painter().text(
+                    close_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    egui::FontId::proportional(12.0),
+                    if hot {
+                        crate::ui_theme::ACCENT_DARK
+                    } else {
+                        crate::ui_theme::MUTED
+                    },
+                );
+            }
+            if response.clicked() {
+                let on_close = response
+                    .interact_pointer_pos()
+                    .is_some_and(|position| close_rect.contains(position));
+                if on_close {
+                    actions.push(TabAction::Close(index));
+                } else {
+                    actions.push(TabAction::Activate(index));
+                }
+            }
+            response.on_hover_text(&label.name);
         }
-        if ui
-            .add(egui::Button::new("+").small().frame(false))
-            .on_hover_text("新建标签（Ctrl+N）")
-            .clicked()
-        {
+        if tool_button(ui, "＋", "新建标签（Ctrl+N）") {
             actions.push(TabAction::New);
         }
     });
     actions
+}
+
+const TAB_MIN_WIDTH: f32 = 92.0;
+const TAB_MAX_TEXT: f32 = 168.0;
+
+/// 标签标题过长时按字符截断并补省略号（宽度预算按 12.5px 字号估算）。
+fn fit_tab_title(ui: &mut egui::Ui, text: &str, budget: f32) -> String {
+    let font = egui::FontId::proportional(12.5);
+    let color = crate::ui_theme::TEXT;
+    if ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color)
+        .size()
+        .x
+        <= budget
+    {
+        return text.to_owned();
+    }
+    let mut result = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{result}{ch}");
+        let width = ui
+            .painter()
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x;
+        if width > budget - 14.0 {
+            break;
+        }
+        result = candidate;
+    }
+    result.push('…');
+    result
 }
 
 /// 菜单栏需要回显的状态：显示开关、当前主题、选中节点形状与样式。
@@ -4276,6 +4490,90 @@ struct MenuToggles {
     theme: usize,
 }
 
+/// 菜单项统一宽度：左标签 + 右对齐快捷键，勾选项在文字前留出固定栏位。
+const MENU_ROW_WIDTH: f32 = 252.0;
+
+/// 一行菜单项：悬停浮出底色，勾选标记与快捷键列对齐。
+fn menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: Option<bool>,
+    enabled: bool,
+) -> bool {
+    let height = 24.0;
+    let desired = egui::vec2(MENU_ROW_WIDTH, height);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let enabled = enabled && ui.is_enabled();
+    let clicked = enabled && response.clicked();
+    if enabled && response.hovered() {
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(4.0, 1.0)),
+            6.0,
+            egui::Color32::from_rgb(230, 238, 229),
+        );
+    }
+    let text_x = rect.left() + 26.0;
+    if checked == Some(true) {
+        ui.painter().text(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "✓",
+            egui::FontId::proportional(12.0),
+            crate::ui_theme::ACCENT,
+        );
+    }
+    let text_color = if enabled {
+        crate::ui_theme::TEXT
+    } else {
+        crate::ui_theme::MUTED
+    };
+    let allowed = egui::Rect::from_min_max(
+        egui::pos2(text_x, rect.top()),
+        egui::pos2(rect.right() - 6.0, rect.bottom()),
+    );
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(13.0),
+        text_color,
+        allowed.width(),
+    );
+    ui.painter().with_clip_rect(allowed).galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    if let Some(shortcut) = shortcut {
+        ui.painter().text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            egui::FontId::proportional(10.5),
+            crate::ui_theme::MUTED,
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    clicked
+}
+
+fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: Option<&str>) -> bool {
+    menu_row(ui, label, shortcut, None, true)
+}
+
+fn menu_check_item(ui: &mut egui::Ui, label: &str, checked: bool) -> bool {
+    menu_row(ui, label, None, Some(checked), true)
+}
+
+/// 子菜单统一留白与宽度，滚轮菜单不会一格宽一格窄。
+fn menu_panel(ui: &mut egui::Ui) {
+    ui.set_min_width(MENU_ROW_WIDTH + 8.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.add_space(2.0);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn menu_bar(
     ui: &mut egui::Ui,
     toggles: MenuToggles,
@@ -4291,134 +4589,126 @@ fn menu_bar(
     let (selected_shape, selected_style) = selected;
     let mut actions = Vec::new();
     egui::MenuBar::new().ui(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         ui.menu_button("文件", |ui| {
-            if ui.button("新建标签        Ctrl+N").clicked() {
+            menu_panel(ui);
+            if menu_item(ui, "新建标签", Some("Ctrl+N")) {
                 actions.push(MenuAction::File(FileCommand::New));
                 ui.close();
             }
-            if ui.button("关闭标签        Ctrl+W").clicked() {
+            if menu_item(ui, "关闭标签", Some("Ctrl+W")) {
                 actions.push(MenuAction::CloseTab);
                 ui.close();
             }
-            if ui.button("打开…           Ctrl+O").clicked() {
+            if menu_item(ui, "打开…", Some("Ctrl+O")) {
                 actions.push(MenuAction::File(FileCommand::Open));
                 ui.close();
             }
-            if ui.button("导入…").clicked() {
+            if menu_item(ui, "导入…", None) {
                 actions.push(MenuAction::File(FileCommand::Import));
                 ui.close();
             }
             ui.separator();
-            if ui.button("保存            Ctrl+S").clicked() {
+            if menu_item(ui, "保存", Some("Ctrl+S")) {
                 actions.push(MenuAction::File(FileCommand::Save));
                 ui.close();
             }
-            if ui.button("另存为…       Ctrl+Shift+S").clicked() {
+            if menu_item(ui, "另存为…", Some("Ctrl+Shift+S")) {
                 actions.push(MenuAction::File(FileCommand::SaveAs));
                 ui.close();
             }
             ui.separator();
-            if ui.button("导出 Markdown…").clicked() {
+            if menu_item(ui, "导出 Markdown…", None) {
                 actions.push(MenuAction::File(FileCommand::ExportMarkdown));
                 ui.close();
             }
-            if ui.button("导出 OPML…").clicked() {
+            if menu_item(ui, "导出 OPML…", None) {
                 actions.push(MenuAction::File(FileCommand::ExportOpml));
                 ui.close();
             }
-            if ui.button("导出 PNG…（2×）").clicked() {
+            if menu_item(ui, "导出 PNG…（2×）", None) {
                 actions.push(MenuAction::File(FileCommand::ExportPng));
                 ui.close();
             }
-            if ui.button("导出 PDF…").clicked() {
+            if menu_item(ui, "导出 PDF…", None) {
                 actions.push(MenuAction::File(FileCommand::ExportPdf));
                 ui.close();
             }
-            if ui.button("导出 SVG…").clicked() {
+            if menu_item(ui, "导出 SVG…", None) {
                 actions.push(MenuAction::File(FileCommand::ExportSvg));
                 ui.close();
             }
             ui.menu_button("导出范围", |ui| {
+                menu_panel(ui);
                 for scope in [
                     crate::ExportScope::Whole,
                     crate::ExportScope::Branch,
                     crate::ExportScope::Selection,
                 ] {
-                    let label = if scope == export_scope {
-                        format!("✓ {}", scope.label())
-                    } else {
-                        format!("　{}", scope.label())
-                    };
-                    if ui.button(label).clicked() {
+                    if menu_check_item(ui, scope.label(), scope == export_scope) {
                         actions.push(MenuAction::SetExportScope(scope));
                         ui.close();
                     }
                 }
             });
             ui.separator();
-            if ui.button("关联 .omind 文件（双击打开）").clicked() {
+            if menu_item(ui, "关联 .omind 文件（双击打开）", None) {
                 actions.push(MenuAction::RegisterAssociation);
                 ui.close();
             }
-            if ui.button("退出").clicked() {
+            if menu_item(ui, "退出", None) {
                 actions.push(MenuAction::Quit);
                 ui.close();
             }
         });
         ui.menu_button("编辑", |ui| {
-            if ui.button("搜索…           Ctrl+F").clicked() {
+            menu_panel(ui);
+            if menu_item(ui, "搜索…", Some("Ctrl+F")) {
                 actions.push(MenuAction::Search);
                 ui.close();
             }
-            if ui.button("插入自由主题（空白双击）").clicked() {
+            if menu_item(ui, "插入自由主题（空白双击）", None) {
                 actions.push(MenuAction::InsertFloating);
                 ui.close();
             }
             ui.menu_button("节点形状", |ui| {
+                menu_panel(ui);
                 for shape in NodeShape::ALL {
-                    let label = if shape == selected_shape {
-                        format!("✓ {}", shape.label())
-                    } else {
-                        format!("　{}", shape.label())
-                    };
-                    if ui.button(label).clicked() {
+                    if menu_check_item(ui, shape.label(), shape == selected_shape) {
                         actions.push(MenuAction::Shape(shape));
                         ui.close();
                     }
                 }
             });
-            if ui.button("节点信息（备注/标记/标签/链接）…").clicked() {
+            if menu_item(ui, "节点信息（备注/标记/标签/链接）…", None) {
                 actions.push(MenuAction::EditNodeMeta);
                 ui.close();
             }
-            if ui.button("局部文字样式（加粗/变色）…").clicked() {
+            if menu_item(ui, "局部文字样式（加粗/变色）…", None) {
                 actions.push(MenuAction::OpenRichText);
                 ui.close();
             }
             ui.menu_button("节点图标", |ui| {
+                menu_panel(ui);
                 for (key, label, glyph) in om_core::ICON_PRESETS {
                     let active = icons.iter().any(|icon| icon == key);
-                    let text = if active {
-                        format!("✓ {glyph} {label}")
-                    } else {
-                        format!("　{glyph} {label}")
-                    };
-                    if ui.button(text).clicked() {
+                    if menu_check_item(ui, &format!("{glyph} {label}"), active) {
                         actions.push(MenuAction::ToggleIcon(key.to_owned()));
                     }
                 }
                 ui.separator();
-                if ui.button("清除全部图标").clicked() {
+                if menu_item(ui, "清除全部图标", None) {
                     actions.push(MenuAction::ClearIcons);
                     ui.close();
                 }
             });
-            if ui.button("公式…").clicked() {
+            if menu_item(ui, "公式…", None) {
                 actions.push(MenuAction::OpenFormula);
                 ui.close();
             }
             ui.menu_button("图片", |ui| {
-                if ui.button("插入图片…").clicked() {
+                menu_panel(ui);
+                if menu_item(ui, "插入图片…", None) {
                     actions.push(MenuAction::InsertImage);
                     ui.close();
                 }
@@ -4427,42 +4717,36 @@ fn menu_bar(
                 } else {
                     "移除图片（当前无图片）"
                 };
-                if ui
-                    .add_enabled(has_image, egui::Button::new(remove_label))
-                    .clicked()
-                {
+                if menu_row(ui, remove_label, None, None, has_image) {
                     actions.push(MenuAction::RemoveImage);
                     ui.close();
                 }
             });
             ui.menu_button("附件", |ui| {
-                if ui.button("添加附件…").clicked() {
+                menu_panel(ui);
+                if menu_item(ui, "添加附件…", None) {
                     actions.push(MenuAction::AddAttachment);
                     ui.close();
                 }
                 let save_label = format!("导出全部附件…（{attachment_count} 个）");
-                if ui
-                    .add_enabled(attachment_count > 0, egui::Button::new(save_label))
-                    .clicked()
-                {
+                if menu_row(ui, &save_label, None, None, attachment_count > 0) {
                     actions.push(MenuAction::SaveAttachments);
                     ui.close();
                 }
-                if ui
-                    .add_enabled(attachment_count > 0, egui::Button::new("清空附件"))
-                    .clicked()
-                {
+                if menu_row(ui, "清空附件", None, None, attachment_count > 0) {
                     actions.push(MenuAction::ClearAttachments);
                     ui.close();
                 }
             });
             ui.separator();
-            if ui.button("快捷键设置…").clicked() {
+            if menu_item(ui, "快捷键设置…", None) {
                 actions.push(MenuAction::OpenShortcuts);
                 ui.close();
             }
             ui.menu_button("节点样式", |ui| {
+                menu_panel(ui);
                 ui.menu_button("填充色", |ui| {
+                    menu_panel(ui);
                     let presets: [(&str, Option<&str>); 6] = [
                         ("跟随主题", None),
                         ("白色", Some("#ffffff")),
@@ -4473,18 +4757,14 @@ fn menu_bar(
                     ];
                     for (label, value) in presets {
                         let active = selected_style.fill.as_deref() == value;
-                        let text = if active {
-                            format!("✓ {label}")
-                        } else {
-                            format!("　{label}")
-                        };
-                        if ui.button(text).clicked() {
+                        if menu_check_item(ui, label, active) {
                             actions.push(MenuAction::SetFill(value.map(str::to_owned)));
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button("文字色", |ui| {
+                    menu_panel(ui);
                     let presets: [(&str, Option<&str>); 5] = [
                         ("跟随主题", None),
                         ("深灰", Some("#1a262e")),
@@ -4494,18 +4774,14 @@ fn menu_bar(
                     ];
                     for (label, value) in presets {
                         let active = selected_style.text.as_deref() == value;
-                        let text = if active {
-                            format!("✓ {label}")
-                        } else {
-                            format!("　{label}")
-                        };
-                        if ui.button(text).clicked() {
+                        if menu_check_item(ui, label, active) {
                             actions.push(MenuAction::SetTextColor(value.map(str::to_owned)));
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button("字号", |ui| {
+                    menu_panel(ui);
                     let presets: [(&str, Option<f32>); 5] = [
                         ("跟随主题", None),
                         ("小 0.85", Some(0.85)),
@@ -4515,12 +4791,7 @@ fn menu_bar(
                     ];
                     for (label, value) in presets {
                         let active = selected_style.font_scale == value;
-                        let text = if active {
-                            format!("✓ {label}")
-                        } else {
-                            format!("　{label}")
-                        };
-                        if ui.button(text).clicked() {
+                        if menu_check_item(ui, label, active) {
                             actions.push(MenuAction::SetFontScale(value));
                             ui.close();
                         }
@@ -4528,35 +4799,38 @@ fn menu_bar(
                 });
             });
             ui.menu_button("高级元素", |ui| {
-                if ui.button("联系线（连接选中节点）").clicked() {
+                menu_panel(ui);
+                if menu_item(ui, "联系线（连接选中节点）", None) {
                     actions.push(MenuAction::AddRelationship);
                     ui.close();
                 }
-                if ui.button("外框（包裹选中节点及子树）").clicked() {
+                if menu_item(ui, "外框（包裹选中节点及子树）", None) {
                     actions.push(MenuAction::AddBoundary);
                     ui.close();
                 }
-                if ui.button("概要（汇总选中兄弟节点）").clicked() {
+                if menu_item(ui, "概要（汇总选中兄弟节点）", None) {
                     actions.push(MenuAction::AddSummary);
                     ui.close();
                 }
-                if ui.button("删除选中节点上的元素").clicked() {
+                if menu_item(ui, "删除选中节点上的元素", None) {
                     actions.push(MenuAction::RemoveElements);
                     ui.close();
                 }
                 if !elements.is_empty() {
                     ui.separator();
                     ui.menu_button("编辑文字", |ui| {
+                        menu_panel(ui);
                         for entry in elements {
-                            if ui.button(&entry.label).clicked() {
+                            if menu_item(ui, &entry.label, None) {
                                 actions.push(MenuAction::EditElement(entry.target));
                                 ui.close();
                             }
                         }
                     });
                     ui.menu_button("删除元素", |ui| {
+                        menu_panel(ui);
                         for entry in elements {
-                            if ui.button(&entry.label).clicked() {
+                            if menu_item(ui, &entry.label, None) {
                                 actions.push(MenuAction::DeleteElement(entry.target));
                                 ui.close();
                             }
@@ -4565,78 +4839,60 @@ fn menu_bar(
                 }
             });
             ui.separator();
-            for (label, key) in [
-                ("撤销            Ctrl+Z", Key::Undo),
-                ("重做            Ctrl+Y", Key::Redo),
-                ("复制            Ctrl+C", Key::Copy),
-                ("粘贴            Ctrl+V", Key::Paste),
-                ("全选            Ctrl+A", Key::SelectAll),
-                ("删除            Delete", Key::Delete),
+            for (label, key, hint) in [
+                ("撤销", Key::Undo, "Ctrl+Z"),
+                ("重做", Key::Redo, "Ctrl+Y"),
+                ("复制", Key::Copy, "Ctrl+C"),
+                ("粘贴", Key::Paste, "Ctrl+V"),
+                ("全选", Key::SelectAll, "Ctrl+A"),
+                ("删除", Key::Delete, "Delete"),
             ] {
-                if ui.button(label).clicked() {
+                if menu_item(ui, label, Some(hint)) {
                     actions.push(MenuAction::Key(key));
                     ui.close();
                 }
             }
         });
         ui.menu_button("视图", |ui| {
-            if ui.button("放大").clicked() {
+            menu_panel(ui);
+            if menu_item(ui, "放大", None) {
                 actions.push(MenuAction::ZoomIn);
                 ui.close();
             }
-            if ui.button("缩小").clicked() {
+            if menu_item(ui, "缩小", None) {
                 actions.push(MenuAction::ZoomOut);
                 ui.close();
             }
-            if ui.button("适应窗口").clicked() {
+            if menu_item(ui, "适应窗口", None) {
                 actions.push(MenuAction::Fit);
                 ui.close();
             }
-            if ui.button("居中选中节点").clicked() {
+            if menu_item(ui, "居中选中节点", None) {
                 actions.push(MenuAction::CenterSelected);
                 ui.close();
             }
             ui.separator();
-            let outline_label = if toggles.outline {
-                "✓ 显示大纲"
-            } else {
-                "　显示大纲"
-            };
-            if ui.button(outline_label).clicked() {
+            if menu_check_item(ui, "显示大纲", toggles.outline) {
                 actions.push(MenuAction::ToggleOutline);
                 ui.close();
             }
-            let minimap_label = if toggles.minimap {
-                "✓ 显示小地图"
-            } else {
-                "　显示小地图"
-            };
-            if ui.button(minimap_label).clicked() {
+            if menu_check_item(ui, "显示小地图", toggles.minimap) {
                 actions.push(MenuAction::ToggleMinimap);
                 ui.close();
             }
-            let panel_label = if toggles.view_panel {
-                "✓ 辅助视图（筛选/聚焦/统计）"
-            } else {
-                "　辅助视图（筛选/聚焦/统计）"
-            };
-            if ui.button(panel_label).clicked() {
+            if menu_check_item(ui, "辅助视图（筛选/聚焦/统计）", toggles.view_panel) {
                 actions.push(MenuAction::ToggleViewPanel);
                 ui.close();
             }
             ui.separator();
-            if ui.button("开始演示        F5").clicked() {
+            if menu_item(ui, "开始演示", Some("F5")) {
                 actions.push(MenuAction::StartPresentation);
                 ui.close();
             }
             ui.menu_button("主题", |ui| {
+                menu_panel(ui);
                 for (index, (label, _)) in om_render::Theme::THEMES.iter().enumerate() {
-                    let text = if index == toggles.theme {
-                        format!("✓ {label}")
-                    } else {
-                        format!("　{label}")
-                    };
-                    if ui.button(text).clicked() {
+                    if menu_check_item(ui, label, index == toggles.theme) {
                         actions.push(MenuAction::SetTheme(index));
                         ui.close();
                     }
@@ -4644,36 +4900,23 @@ fn menu_bar(
             });
         });
         ui.menu_button("布局", |ui| {
+            menu_panel(ui);
             for kind in LayoutKind::ALL {
-                let label = if kind == layout_kind {
-                    format!("✓ {}", kind.label())
-                } else {
-                    format!("　{}", kind.label())
-                };
-                if ui.button(label).clicked() {
+                if menu_check_item(ui, kind.label(), kind == layout_kind) {
                     actions.push(MenuAction::Layout(kind));
                     ui.close();
                 }
             }
             ui.separator();
             ui.menu_button("应用到选中分支", |ui| {
-                let inherit_label = if branch_layout.is_none() {
-                    "✓ 继承整图布局"
-                } else {
-                    "　继承整图布局"
-                };
-                if ui.button(inherit_label).clicked() {
+                menu_panel(ui);
+                if menu_check_item(ui, "继承整图布局", branch_layout.is_none()) {
                     actions.push(MenuAction::BranchLayout(None));
                     ui.close();
                 }
                 ui.separator();
                 for kind in LayoutKind::ALL {
-                    let label = if branch_layout == Some(kind) {
-                        format!("✓ {}", kind.label())
-                    } else {
-                        format!("　{}", kind.label())
-                    };
-                    if ui.button(label).clicked() {
+                    if menu_check_item(ui, kind.label(), branch_layout == Some(kind)) {
                         actions.push(MenuAction::BranchLayout(Some(kind)));
                         ui.close();
                     }
@@ -4681,7 +4924,8 @@ fn menu_bar(
             });
         });
         ui.menu_button("帮助", |ui| {
-            if ui.button("关于 OpenMind").clicked() {
+            menu_panel(ui);
+            if menu_item(ui, "关于 OpenMind", None) {
                 actions.push(MenuAction::About);
                 ui.close();
             }
@@ -5022,7 +5266,7 @@ mod tests {
         let layout = sample_layout();
         let view = ViewState::new(1.0, [240.0, 82.0]);
         let viewport = [800.0, 600.0];
-        let chrome = [0.0, MENU_HEIGHT];
+        let chrome = [0.0, CHROME_HEIGHT];
         let screen =
             egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(viewport[0], viewport[1]));
         let ctx = egui::Context::default();
@@ -5081,7 +5325,7 @@ mod tests {
         let world = map.map_to_world([drag_to.x, drag_to.y]);
         // 视口中心 = 落点世界坐标 - 菜单栏遮挡的一半（zoom = 1）
         assert!((center[0] - world[0]).abs() < 0.5);
-        assert!((center[1] - (world[1] - MENU_HEIGHT * 0.5)).abs() < 0.5);
+        assert!((center[1] - (world[1] - CHROME_HEIGHT * 0.5)).abs() < 0.5);
     }
 
     fn tab(title: &str) -> Tab {

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub mod icon;
 pub mod outline;
 pub mod shortcuts;
+pub mod ui_theme;
 pub mod window;
 
 /// 把 `.omind` 关联到当前可执行文件（仅当前用户，M05-08/M12-05）。

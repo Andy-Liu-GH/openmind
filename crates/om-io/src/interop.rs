@@ -724,19 +724,19 @@ fn parse_xml(text: &str) -> Result<XmlNode, IoError> {
             node.text.push_str(&text[cursor..start]);
         }
         let chunk = &text[start..];
-        if chunk.starts_with("<!--") {
-            let Some(end) = chunk[4..].find("-->") else {
+        if let Some(body) = chunk.strip_prefix("<!--") {
+            let Some(end) = body.find("-->") else {
                 break;
             };
             cursor = start + 4 + end + 3;
             continue;
         }
-        if chunk.starts_with("<![CDATA[") {
-            let Some(end) = chunk[9..].find("]]>") else {
+        if let Some(body) = chunk.strip_prefix("<![CDATA[") {
+            let Some(end) = body.find("]]>") else {
                 break;
             };
             if let Some(node) = stack.last_mut() {
-                node.text.push_str(&chunk[9..9 + end]);
+                node.text.push_str(&body[..end]);
             }
             cursor = start + 9 + end + 3;
             continue;
