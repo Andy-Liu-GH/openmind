@@ -617,9 +617,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         .enumerate()
         .filter(|(index, pixel)| {
             *index % export_3x.width as usize >= 2048
-                && (pixel[0] as i32 - 246).abs()
-                    + (pixel[1] as i32 - 248).abs()
-                    + (pixel[2] as i32 - 244).abs()
+                && (pixel[0] as i32 - 243).abs()
+                    + (pixel[1] as i32 - 246).abs()
+                    + (pixel[2] as i32 - 241).abs()
                     > 12
         })
         .count();

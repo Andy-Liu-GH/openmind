@@ -103,16 +103,20 @@ impl Default for Theme {
 
 impl Theme {
     /// 内置主题（M04-07 要求 ≥8 套）：5 套浅色 + 3 套深色。
+    /// 色值是按 sRGB 设计后换算出的线性分量，个别数值会撞上 clippy 的常量近似检查。
+    #[allow(clippy::approx_constant)]
     pub const THEMES: [(&'static str, Theme); 8] = [
         (
+            // 默认主题：色值取自外壳调色板（sRGB → linear 后写入，
+            // 画布 #F3F6F1、根节点 #3D7A57、正文 #22302A、连线 #96B09E）
             "海盐",
             Theme {
-                canvas: [0.965, 0.972, 0.955, 1.0],
-                root_fill: [0.12, 0.38, 0.48, 1.0],
+                canvas: [0.8963, 0.9216, 0.8796, 1.0],
+                root_fill: [0.0467, 0.1946, 0.0953, 1.0],
                 node_fill: [1.0, 1.0, 1.0, 1.0],
-                text: [0.10, 0.15, 0.18, 1.0],
+                text: [0.0160, 0.0296, 0.0232, 1.0],
                 root_text: [1.0, 1.0, 1.0, 1.0],
-                edge: [0.43, 0.58, 0.62, 1.0],
+                edge: [0.3050, 0.4342, 0.3419, 1.0],
             },
         ),
         (
@@ -655,6 +659,9 @@ impl Renderer {
         let mut stats: Option<RenderStats> = None;
 
         let mut top = 0u32;
+        // 布局与视口都已按 scale 放大，相机倍率沿用 base_view.zoom（世界坐标已是放大后的）
+        let tile_zoom = base_view.zoom;
+        let full_center = [full_width as f32 * 0.5, full_height as f32 * 0.5];
         while top < full_height {
             let tile_height = tile_limit.min(full_height - top);
             let mut left = 0u32;
@@ -662,11 +669,9 @@ impl Renderer {
                 let tile_width = tile_limit.min(full_width - left);
                 let center = [
                     base_view.center[0]
-                        + (full_width as f32 * 0.5 - left as f32 - tile_width as f32 * 0.5)
-                            / base_view.zoom,
+                        + (left as f32 + tile_width as f32 * 0.5 - full_center[0]) / tile_zoom,
                     base_view.center[1]
-                        + (full_height as f32 * 0.5 - top as f32 - tile_height as f32 * 0.5)
-                            / base_view.zoom,
+                        + (top as f32 + tile_height as f32 * 0.5 - full_center[1]) / tile_zoom,
                 ];
                 let tile = self.render(
                     document,
@@ -675,7 +680,7 @@ impl Renderer {
                     RenderOptions {
                         width: tile_width,
                         height: tile_height,
-                        view: Some(ViewState::new(base_view.zoom, center)),
+                        view: Some(ViewState::new(tile_zoom, center)),
                         scale,
                         ..options.clone()
                     },
@@ -1946,6 +1951,8 @@ fn push_segment(
 }
 
 /// 解析 `#RRGGBB`；格式不对时返回 None，节点退回主题色。
+/// 文档里写的是 sRGB 色值，渲染管线按线性空间混合，这里直接换算成线性分量，
+/// 否则用户选的颜色会被整体提亮（`#ffcc00` 会显示成偏白的浅黄）。
 fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
     let value = value.trim().trim_start_matches('#');
     if value.len() != 6 {
@@ -1955,11 +1962,20 @@ fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
     let green = u8::from_str_radix(&value[2..4], 16).ok()?;
     let blue = u8::from_str_radix(&value[4..6], 16).ok()?;
     Some([
-        red as f32 / 255.0,
-        green as f32 / 255.0,
-        blue as f32 / 255.0,
+        srgb_to_linear(red as f32 / 255.0),
+        srgb_to_linear(green as f32 / 255.0),
+        srgb_to_linear(blue as f32 / 255.0),
         1.0,
     ])
+}
+
+/// sRGB 分量（0..=1）→ 线性分量，供顶点色/清屏色使用。
+pub fn srgb_to_linear(component: f32) -> f32 {
+    if component <= 0.04045 {
+        component / 12.92
+    } else {
+        ((component + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// 标记颜色（M06-04）：键名由 om-core 的 MARKER_PRESETS 定义，未知键用灰色兜底。
@@ -2544,6 +2560,54 @@ mod tests {
     }
 
     #[test]
+    fn stitched_export_matches_single_pass_render() {
+        let mut editor = om_core::DocumentEditor::new("根");
+        let root = editor.document().root();
+        for index in 0..6 {
+            editor
+                .insert_topic(root, format!("分支 {index}"))
+                .expect("插入分支");
+        }
+        let mut text = TextEngine::new_embedded();
+        let layout =
+            om_layout::layout_right_tree(editor.document(), &mut text, LayoutConfig::default());
+        let Ok(mut renderer) = Renderer::new() else {
+            return;
+        };
+        let center = [
+            layout.bounds.x + layout.bounds.width * 0.5,
+            layout.bounds.y + layout.bounds.height * 0.5,
+        ];
+        let view = ViewState::new(1.0, center);
+        // 宽度 2400 会跨过 2048 的瓦片边界，与一次性渲染逐像素比对
+        let options = RenderOptions {
+            layout: LayoutConfig::default(),
+            selected: None,
+            width: 2400,
+            height: 600,
+            view: Some(view),
+            preedit: None,
+            highlight: None,
+            selection_box: None,
+            transparent: false,
+            scale: 1.0,
+            theme: Theme::default(),
+        };
+        let single = renderer
+            .render(editor.document(), &layout, &mut text, options.clone())
+            .expect("单次渲染");
+        let stitched = renderer
+            .render_scaled(editor.document(), &layout, &mut text, options, 1.0)
+            .expect("分块渲染");
+        assert_eq!((stitched.width, stitched.height), (2400, 600));
+        let mut worst = 0i32;
+        for (left, right) in single.rgba.iter().zip(stitched.rgba.iter()) {
+            worst = worst.max((*left as i32 - *right as i32).abs());
+        }
+        assert!(worst <= 2, "拼接与单次渲染最大差值 {worst}");
+    }
+
+    #[test]
     fn scaled_export_stitches_tiles_into_full_size_image() {
         let mut editor = om_core::DocumentEditor::new("根");
         let root = editor.document().root();
@@ -2559,10 +2623,10 @@ mod tests {
         let Ok(mut renderer) = Renderer::new() else {
             return;
         };
-        // 放大到 2 倍视图，让内容跨过 2048 的瓦片边界，验证拼接确实发生
+        // 放大到 2.5 倍并居中到内容，让内容跨过 2048 的瓦片边界，验证拼接确实发生
         let center = [
-            layout.bounds.x * 3.0 + layout.bounds.width * 1.5,
-            layout.bounds.y * 3.0 + layout.bounds.height * 1.5,
+            layout.bounds.x + layout.bounds.width * 0.5,
+            layout.bounds.y + layout.bounds.height * 0.5,
         ];
         let output = renderer
             .render_scaled(
@@ -2574,7 +2638,7 @@ mod tests {
                     selected: None,
                     width: 800,
                     height: 300,
-                    view: Some(ViewState::new(2.0, center)),
+                    view: Some(ViewState::new(2.5, center)),
                     preedit: None,
                     highlight: None,
                     selection_box: None,
@@ -2587,7 +2651,9 @@ mod tests {
             .expect("分块导出");
         assert_eq!((output.width, output.height), (2400, 900));
         assert!(output.non_background_pixel_ratio() > 0.001);
-        // 第二块瓦片（x >= 2048）必须有非纸色像素，说明确实拼接了多块
+        // 背景色直接取左上角像素，避免把主题画布色写死在断言里
+        let background = [output.rgba[0], output.rgba[1], output.rgba[2]];
+        // 第二块瓦片（x >= 2048）必须有内容像素，说明确实拼接了多块
         let right_tile = output
             .rgba
             .as_chunks::<4>()
@@ -2596,9 +2662,9 @@ mod tests {
             .enumerate()
             .filter(|(index, pixel)| {
                 *index % output.width as usize >= 2048
-                    && (pixel[0] as i32 - 246).abs()
-                        + (pixel[1] as i32 - 248).abs()
-                        + (pixel[2] as i32 - 244).abs()
+                    && (pixel[0] as i32 - background[0] as i32).abs()
+                        + (pixel[1] as i32 - background[1] as i32).abs()
+                        + (pixel[2] as i32 - background[2] as i32).abs()
                         > 12
             })
             .count();
