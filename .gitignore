@@ -1,12 +1,13 @@
 # 构建产物
 /target
-poc/target
-poc/*/target
 *.prev.exe
 *.pdb
 *.ilk
 *.exp
 *.lib
+
+# 本地源码快照（打包前的 zip 备份，动辄几十 MB，不进版本库）
+/snapshots
 
 # 运行期生成（冒烟输出、调试日志、截图）
 smoke*.txt

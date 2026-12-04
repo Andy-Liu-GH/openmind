@@ -1,7 +1,0 @@
-[workspace]
-resolver = "2"
-members = ["common", "g1-render", "g2-editor", "g3-layers", "g4-layout", "g5-font"]
-
-[profile.release]
-opt-level = 3
-codegen-units = 1
