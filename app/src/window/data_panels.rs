@@ -62,10 +62,24 @@ pub(crate) fn panel_tree_table(
                             ui.add_space(6.0);
                             ui.label(priority_label(row.priority));
                             ui.add_space(6.0);
+                            // 进度条要一眼看出填了多少：槽是凹槽灰，填充用品牌蓝，
+                            // 文字在蓝段上走白字、还没填到文字时走正文色，两种底上都读得清
+                            let on_blue = row.progress >= 15;
+                            let ink = if on_blue {
+                                egui::Color32::WHITE
+                            } else {
+                                crate::ui_theme::text()
+                            };
                             ui.add(
                                 egui::ProgressBar::new(row.progress as f32 / 100.0)
-                                    .desired_width(92.0)
-                                    .text(format!("{}%", row.progress)),
+                                    .desired_width(96.0)
+                                    .desired_height(16.0)
+                                    .fill(crate::ui_theme::accent())
+                                    .text(
+                                        egui::RichText::new(format!("{}%", row.progress))
+                                            .color(ink)
+                                            .size(crate::ui_theme::FONT_SMALL),
+                                    ),
                             );
                             ui.add_space(6.0);
                             ui.label(row.due.as_deref().unwrap_or("—"));

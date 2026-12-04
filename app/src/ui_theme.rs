@@ -40,6 +40,9 @@ pub struct Palette {
     pub faint_bg: Color32,
     pub code_bg: Color32,
     pub selection_bg: Color32,
+    /// 凹槽底：滑块轨道、进度条槽、下拉背景。比面板底色明显深一档，
+    /// 否则白底白槽，控件等于隐形（输入框除外，它靠描边而不是凹槽）。
+    pub inset_bg: Color32,
 }
 
 /// 浅色：近白带蓝，与画布 #F6F8FB 无缝衔接。
@@ -70,6 +73,7 @@ pub const LIGHT: Palette = Palette {
     faint_bg: Color32::from_rgb(243, 246, 250),
     code_bg: Color32::from_rgb(244, 247, 251),
     selection_bg: Color32::from_rgb(214, 228, 250),
+    inset_bg: Color32::from_rgb(232, 237, 245),
 };
 
 /// 深色：近黑带蓝的玻璃层，强调色提亮到 #5B9BFF 以适应暗底。
@@ -100,6 +104,7 @@ pub const DARK: Palette = Palette {
     faint_bg: Color32::from_rgb(21, 26, 34),
     code_bg: Color32::from_rgb(22, 27, 35),
     selection_bg: Color32::from_rgb(38, 58, 92),
+    inset_bg: Color32::from_rgb(14, 18, 25),
 };
 
 static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -209,6 +214,9 @@ pub fn code_bg() -> Color32 {
 pub fn selection_bg() -> Color32 {
     palette().selection_bg
 }
+pub fn inset_bg() -> Color32 {
+    palette().inset_bg
+}
 
 /// 统一圆角：按钮 8、面板 12、胶囊取足够大的值。
 pub const RADIUS_BUTTON: u8 = 8;
@@ -301,7 +309,9 @@ pub(crate) fn apply_mode(ctx: &egui::Context, dark_theme: bool) {
         color: Color32::from_black_alpha(if dark_theme { 66 } else { 38 }),
     };
     visuals.faint_bg_color = p.faint_bg;
-    visuals.extreme_bg_color = p.surface;
+    // 凹槽（滑块轨道、进度条槽、下拉背景）用比面板深一档的灰，白底白槽等于隐形；
+    // 输入框反过来走白底 + 描边，一眼能认出「这里可以打字」。
+    visuals.extreme_bg_color = p.inset_bg;
     visuals.text_edit_bg_color = Some(p.surface);
     visuals.code_bg_color = p.code_bg;
     visuals.hyperlink_color = p.accent;
@@ -309,6 +319,8 @@ pub(crate) fn apply_mode(ctx: &egui::Context, dark_theme: bool) {
     visuals.selection.bg_fill = p.selection_bg;
     visuals.selection.stroke = Stroke::new(1.0, p.accent_dark);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    // 滑块从起点到当前值填一段淡蓝：光有灰轨道，看不出「值是几」
+    visuals.slider_trailing_fill = true;
 
     let corner = CornerRadius::same(RADIUS_BUTTON);
     let widgets = &mut visuals.widgets;
@@ -317,23 +329,26 @@ pub(crate) fn apply_mode(ctx: &egui::Context, dark_theme: bool) {
     widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     widgets.noninteractive.corner_radius = corner;
-    widgets.inactive.bg_fill = p.surface;
+    // 滑块轨道与手柄用的是 inactive.bg_fill（按钮底走 weak_bg_fill，不受影响）
+    widgets.inactive.bg_fill = p.inset_bg;
     // 默认没有底色，按钮与菜单项与背景齐平，只在悬停时浮出。
     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    widgets.inactive.bg_stroke = Stroke::NONE;
+    // 输入框、滑块手柄、勾选框都靠这条 1px 描边立起来：没有它，白底控件要凑近才看得见
+    widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_strong);
     widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     widgets.inactive.corner_radius = corner;
     widgets.inactive.expansion = 0.0;
     // 悬停用菜单蓝染：菜单栏按钮靠这一层，底上必须一眼能看出停在哪一项
     widgets.hovered.bg_fill = p.menu_hover_bg;
     widgets.hovered.weak_bg_fill = p.menu_hover_bg;
-    widgets.hovered.bg_stroke = Stroke::NONE;
+    // 悬停时描边转强调蓝，聚焦（active）再深一档，操作对象始终有边界
+    widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent_soft);
     widgets.hovered.fg_stroke = Stroke::new(1.0, p.menu_hover_text);
     widgets.hovered.corner_radius = corner;
     widgets.hovered.expansion = 0.0;
     widgets.active.bg_fill = p.active_bg;
     widgets.active.weak_bg_fill = p.active_bg;
-    widgets.active.bg_stroke = Stroke::NONE;
+    widgets.active.bg_stroke = Stroke::new(1.0, p.accent_dark);
     widgets.active.fg_stroke = Stroke::new(1.0, p.menu_hover_text);
     widgets.active.corner_radius = corner;
     widgets.active.expansion = 0.0;

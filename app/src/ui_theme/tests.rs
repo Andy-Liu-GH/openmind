@@ -128,6 +128,56 @@ fn dark_mode_switch_only_touches_the_global_flag() {
 }
 
 #[test]
+fn inputs_and_slots_stay_visible_on_white_panels() {
+    for (name, p, dark_theme) in [("浅色", LIGHT, false), ("深色", DARK, true)] {
+        let ctx = egui::Context::default();
+        apply_mode(&ctx, dark_theme);
+        let theme = if dark_theme {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let visuals = ctx.style_of(theme).visuals.clone();
+        let panel = luminance(visuals.panel_fill);
+        let slot = luminance(visuals.extreme_bg_color);
+
+        // 凹槽（滑块轨道、进度条槽）必须与面板底色分得开：浅色靠更灰，深色靠更暗
+        if dark_theme {
+            assert!(
+                slot < panel,
+                "{name}：凹槽应比面板更暗，实际槽 {slot:.3} / 面板 {panel:.3}"
+            );
+        } else {
+            assert!(
+                panel - slot > 0.04,
+                "{name}：凹槽与面板底色只差 {:.3}，白底白槽等于隐形",
+                panel - slot
+            );
+        }
+
+        // 输入框、滑块手柄、勾选框都靠 1px 描边立起来，不能是 Stroke::NONE
+        let stroke = visuals.widgets.inactive.bg_stroke;
+        assert!(stroke.width >= 1.0, "{name}：控件描边被关掉了");
+        let edge = (luminance(stroke.color) - panel).abs();
+        assert!(edge > 0.1, "{name}：描边与面板对比不足（{edge:.3}）");
+
+        // 输入框底色要比面板更「实」，浅色是纯白、深色是更亮的一档面
+        assert_eq!(
+            visuals.text_edit_bg_color,
+            Some(p.surface),
+            "{name}：输入框底色没有和面板分开"
+        );
+
+        // 进度条填充是品牌蓝，压在凹槽上必须跳出来
+        let fill_edge = (luminance(p.accent) - slot).abs();
+        assert!(
+            fill_edge > 0.3,
+            "{name}：进度条填充与凹槽的亮度差只有 {fill_edge:.3}"
+        );
+    }
+}
+
+#[test]
 fn default_document_style_is_light() {
     let style = om_core::DocumentStyle::modern();
     let background = style
