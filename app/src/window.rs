@@ -380,8 +380,12 @@ impl Shell {
                     });
             }
             if outline_visible && !presenting && !zen_mode {
+                // 面板自己的 frame 已经画了 1px 边框，egui 默认还会在边框外侧再画一条
+                // 分隔线，两条线并排就成了「双线」，其中能拖的那条看着像凭空多出来的。
+                // 关掉默认分隔线：平时只留边框，鼠标靠边时才出现拖拽提示线。
                 let response = egui::Panel::left("outline")
                     .resizable(true)
+                    .show_separator_line(false)
                     .default_size(self.outline_width)
                     .size_range(
                         crate::panel_prefs::OUTLINE_MIN_WIDTH
@@ -408,6 +412,7 @@ impl Shell {
                     let revision = app.documents().revision();
                     let response = egui::Panel::right("compare")
                         .resizable(true)
+                        .show_separator_line(false)
                         .default_size(self.compare_width)
                         .size_range(220.0..=560.0)
                         .frame(panel_frame)
@@ -429,6 +434,7 @@ impl Shell {
                 // 样式面板停靠画布右侧：先让右侧栏占位，画布与缩略图都按剩下的区域算
                 let response = egui::Panel::right("appearance")
                     .resizable(true)
+                    .show_separator_line(false)
                     .default_size(self.appearance_width)
                     .size_range(
                         crate::panel_prefs::APPEARANCE_MIN_WIDTH

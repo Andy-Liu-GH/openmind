@@ -273,6 +273,9 @@ pub(crate) fn apply_mode(ctx: &egui::Context, dark_theme: bool) {
     style.spacing.interact_size = vec2(42.0, 27.0);
     style.spacing.menu_margin = Margin::symmetric(8, 8);
     style.spacing.menu_width = 250.0;
+    // egui 默认的侧栏拖拽命中区只有 3px，压在 1px 分隔线上，看着像「一条线凭空能拖」；
+    // 放宽到 6px，边缘才像一个正常的拖拽手柄（面板内缩 14，不会挡住内容控件）。
+    style.interaction.resize_grab_radius_side = 6.0;
 
     let mut visuals = if dark_theme {
         egui::Visuals::dark()
