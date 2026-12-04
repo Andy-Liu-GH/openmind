@@ -39,6 +39,13 @@ jobs:
       - name: 离屏冒烟与导出
         run: ./target/release/om-app.exe --smoke --output-dir target/ci-smoke
 
+      - name: 20k 节点性能门禁
+        run: ./target/release/om-app.exe --stress 20000 --stress-gate
+
+      - name: MCP 端到端（stdio JSON-RPC）
+        shell: pwsh
+        run: ./.github/scripts/mcp-e2e.ps1 -Exe ./target/release/om-app.exe
+
       - name: 上传冒烟产物
         if: always()
         uses: actions/upload-artifact@v4

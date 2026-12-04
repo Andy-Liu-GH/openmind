@@ -1,0 +1,35 @@
+// Windows 资源脚本（由 build.rs 读取、替换版本占位符后编译进 exe）
+//
+// __OM_VERSION_CSV__ 形如 0,1,0,0，取自 workspace 的 CARGO_PKG_VERSION；
+// __OM_VERSION_STR__ 形如 0.1.0。build.rs 负责替换，这里只留模板。
+
+IDI_ICON1 ICON "assets/OpenMind.ico"
+
+1 VERSIONINFO
+FILEVERSION __OM_VERSION_CSV__
+PRODUCTVERSION __OM_VERSION_CSV__
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "OpenMind"
+            VALUE "FileDescription", "OpenMind 思维导图"
+            VALUE "FileVersion", "__OM_VERSION_STR__"
+            VALUE "InternalName", "om-app"
+            VALUE "OriginalFilename", "om-app.exe"
+            VALUE "ProductName", "OpenMind"
+            VALUE "ProductVersion", "__OM_VERSION_STR__"
+            VALUE "LegalCopyright", "MIT OR Apache-2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

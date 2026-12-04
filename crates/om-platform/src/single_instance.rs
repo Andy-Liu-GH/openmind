@@ -16,8 +16,16 @@ use std::time::{Duration, Instant};
 
 const PORT_BASE: u16 = 47_000;
 const PORT_SPAN: u16 = 1_000;
+/// 命名实例哈希到的端口被无关程序占用时，向后探测的候选数量。
+const PORT_CANDIDATES: u16 = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 const READ_TIMEOUT: Duration = Duration::from_millis(800);
+/// 探测陌生端口时只等这么点回执，避免被无关监听程序拖慢启动。
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// 新协议前缀：老版本会把整行当路径，因此仍能读走并回执（只是不认命令）。
+const OPEN_PREFIX: &str = "OM-OPEN\t";
+/// 要求「没有窗口的僵尸实例」让出实例名。
+const QUIT_COMMAND: &str = "OM-QUIT";
 
 /// 主实例句柄：持有互斥量与请求接收端。进程存活期间必须不 drop。
 pub struct Instance {
@@ -27,8 +35,23 @@ pub struct Instance {
 }
 
 /// 拆分后的互斥量守卫，留在主线程保证进程退出前一直被持有。
+///
+/// drop 时会顺带让监听线程退出，端口随之释放。进程正常退出时本来就会回收，
+/// 但测试与「切换实例」场景需要能干净地交还名字与端口。
 pub struct InstanceGuard {
     _mutex: mutex::MutexGuard,
+    /// 监听线程的退出标记
+    stop: Arc<AtomicBool>,
+    /// 监听地址，用来唤醒阻塞在 accept 上的线程
+    address: SocketAddr,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // 自连一次把 accept 叫醒；连不上也无所谓，线程下一次收到连接时会看到标记
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(50));
+    }
 }
 
 /// 主实例的窗口就绪标记；由 UI 线程在建好窗口后置位，关闭时清位。
@@ -73,20 +96,43 @@ impl Instance {
         let Some(guard) = mutex::MutexGuard::acquire(&format!("Local\\{name}")) else {
             return Ok(None);
         };
-        let address = address_for(name);
-        let listener = match TcpListener::bind(address) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Ok(None),
-            Err(error) => return Err(error),
+        // 哈希端口可能被无关程序占用：向后探测几个邻端口。本机只有一个
+        // OpenMind 实例时一定绑得上；转发方按同一顺序探测，能找到实际端口。
+        let mut listener = None;
+        for port in candidate_ports(name) {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(bound) => {
+                    listener = Some(bound);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(listener) = listener else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "候选端口全部被占用",
+            ));
         };
         let ready = ReadyHandle {
             ready: Arc::new(AtomicBool::new(false)),
         };
         let flag = Arc::clone(&ready.ready);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let address = listener.local_addr().unwrap_or(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            candidate_ports(name).next().unwrap_or(PORT_BASE),
+        )));
         let (sender, requests) = channel();
         std::thread::spawn(move || {
             let started = Instant::now();
             for stream in listener.incoming() {
+                // 守卫已 drop：不再接新请求，退出并释放端口
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok(mut stream) = stream else {
                     continue;
                 };
@@ -98,8 +144,16 @@ impl Instance {
                         continue;
                     }
                 }
+                let text = line.trim_end_matches(['\r', '\n']);
+                if text == QUIT_COMMAND {
+                    // 调用方已确认窗口不在了：应答后退出交还实例名，清掉僵尸进程
+                    let _ = stream.write_all(b"q\n");
+                    let _ = stream.flush();
+                    std::process::exit(0);
+                }
+                let payload = text.strip_prefix(OPEN_PREFIX).unwrap_or(text);
                 if flag.load(Ordering::SeqCst) {
-                    let path = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let path = payload.to_owned();
                     if sender.send(PathBuf::from(path)).is_err() {
                         break;
                     }
@@ -120,7 +174,11 @@ impl Instance {
         });
         Ok(Some(Self {
             requests,
-            guard: InstanceGuard { _mutex: guard },
+            guard: InstanceGuard {
+                _mutex: guard,
+                stop,
+                address,
+            },
             ready,
         }))
     }
@@ -159,35 +217,72 @@ pub fn forward_open_request_detailed(
     name: &str,
     path: Option<&std::path::Path>,
 ) -> std::io::Result<(ForwardOutcome, Option<u32>)> {
-    let address = address_for(name);
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
-        return Ok((ForwardOutcome::Absent, None));
-    };
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    let mut line = path
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
+    let mut line = String::from(OPEN_PREFIX);
+    line.push_str(
+        &path
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    );
     line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    stream.flush()?;
-    let mut ack = String::new();
-    match BufReader::new(&stream).read_line(&mut ack) {
-        Ok(0) => Ok((ForwardOutcome::Absent, None)),
-        Ok(_) => {
-            let mut parts = ack.split_whitespace();
-            let tag = parts.next().unwrap_or_default();
-            let pid = parts.next().and_then(|value| value.parse::<u32>().ok());
-            let outcome = match tag {
-                "1" => ForwardOutcome::Delivered,
-                "s" => ForwardOutcome::Absent,
-                _ => ForwardOutcome::Pending,
-            };
-            Ok((outcome, pid))
+    for address in candidate_addresses(name) {
+        let Ok(mut stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+        if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+            continue;
         }
-        // 旧版主实例只收请求不回应：按不可用处理，让新进程自己开窗
-        Err(_) => Ok((ForwardOutcome::Absent, None)),
+        let mut ack = String::new();
+        match BufReader::new(&stream).read_line(&mut ack) {
+            // 连上却没人应：多半是占用端口的无关程序，换下一个候选端口
+            Ok(0) | Err(_) => continue,
+            Ok(_) => {
+                let mut parts = ack.split_whitespace();
+                let tag = parts.next().unwrap_or_default();
+                let pid = parts.next().and_then(|value| value.parse::<u32>().ok());
+                match tag {
+                    "1" => return Ok((ForwardOutcome::Delivered, pid)),
+                    // 旧实例长时间没有窗口，已自行让位
+                    "s" => return Ok((ForwardOutcome::Absent, None)),
+                    // 窗口仍在初始化：先回「未就绪」，让新进程稍后重试
+                    "0" => return Ok((ForwardOutcome::Pending, None)),
+                    // 不认识的回应：不是 OpenMind，继续探测
+                    _ => continue,
+                }
+            }
+        }
     }
+    Ok((ForwardOutcome::Absent, None))
+}
+
+/// 让「窗口已销毁、只剩监听线程」的旧实例退出，交还实例名。
+///
+/// 返回 `true` 表示对端确认并已退出（调用方可以重新 `acquire`）。
+pub fn request_quit(name: &str) -> bool {
+    for address in candidate_addresses(name) {
+        let Ok(mut stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+        if stream
+            .write_all(format!("{QUIT_COMMAND}\n").as_bytes())
+            .is_err()
+            || stream.flush().is_err()
+        {
+            continue;
+        }
+        let mut ack = String::new();
+        if BufReader::new(&stream).read_line(&mut ack).is_ok() && ack.trim() == "q" {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_addresses(name: &str) -> impl Iterator<Item = SocketAddr> {
+    candidate_ports(name).map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
 /// 指定进程是否存在带标题的可见顶层窗口。
@@ -294,15 +389,30 @@ pub fn has_visible_window_with_title_containing(_needle: &str) -> bool {
     true
 }
 
+/// 监听地址；测试用来确认 drop 之后端口确实被释放。
+#[cfg(test)]
+impl Instance {
+    fn listening_address(&self) -> SocketAddr {
+        self.guard.address
+    }
+}
+
+/// 实例名对应的首选端口（第一个候选）。仅供测试断言使用。
+#[cfg(test)]
 fn address_for(name: &str) -> SocketAddr {
+    let port = candidate_ports(name).next().unwrap_or(PORT_BASE);
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+fn candidate_ports(name: &str) -> impl Iterator<Item = u16> {
     // FNV-1a：跨平台稳定，避免 std 哈希每次启动随机
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in name.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let port = PORT_BASE + (hash % u64::from(PORT_SPAN)) as u16;
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    let base = (hash % u64::from(PORT_SPAN)) as u16;
+    (0..PORT_CANDIDATES).map(move |offset| PORT_BASE + (base + offset) % PORT_SPAN)
 }
 
 #[cfg(windows)]
@@ -363,100 +473,4 @@ mod mutex {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn unique_name(label: &str) -> String {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        format!("OpenMindTest.{label}.{stamp}")
-    }
-
-    #[test]
-    fn port_is_stable_for_same_name_and_differs_for_other_names() {
-        assert_eq!(address_for("OpenMind"), address_for("OpenMind"));
-        assert_ne!(address_for("OpenMind"), address_for("OpenMind.2"));
-        let address = address_for("OpenMind");
-        assert_eq!(address.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert!((PORT_BASE..PORT_BASE + PORT_SPAN).contains(&address.port()));
-    }
-
-    #[test]
-    fn second_acquire_reports_existing_and_forward_reaches_primary() {
-        let name = unique_name("single");
-        let instance = Instance::acquire(&name).unwrap().expect("首个实例获得锁");
-        assert!(
-            Instance::acquire(&name).unwrap().is_none(),
-            "同名第二个实例应被拒绝"
-        );
-
-        let (requests, _guard, ready) = instance.split();
-        ready.mark_ready();
-        let target = std::env::temp_dir().join("forwarded.omind");
-        assert_eq!(
-            forward_open_request(&name, Some(&target)).unwrap(),
-            ForwardOutcome::Delivered
-        );
-        let received = requests
-            .recv_timeout(Duration::from_secs(2))
-            .expect("主实例应收到转发路径");
-        assert_eq!(received, target);
-        // 回执里带对端 PID，转发方能据此确认窗口是否真的还在
-        let (outcome, peer) = forward_open_request_detailed(&name, Some(&target)).unwrap();
-        assert_eq!(outcome, ForwardOutcome::Delivered);
-        assert_eq!(peer, Some(std::process::id()));
-        // 这次也会投递一条请求，消费掉以免干扰后面的「激活」断言
-        assert_eq!(
-            requests.recv_timeout(Duration::from_secs(2)).unwrap(),
-            target
-        );
-
-        // 只激活窗口（空路径）也能送达
-        assert_eq!(
-            forward_open_request(&name, None).unwrap(),
-            ForwardOutcome::Delivered
-        );
-        let activate = requests
-            .recv_timeout(Duration::from_secs(2))
-            .expect("应收到激活请求");
-        assert!(activate.as_os_str().is_empty());
-    }
-
-    #[test]
-    fn forward_reports_pending_until_window_is_ready() {
-        let name = unique_name("pending");
-        let instance = Instance::acquire(&name).unwrap().expect("首个实例获得锁");
-        let (requests, _guard, ready) = instance.split();
-        // 窗口还没建好：请求不能被吞掉，也不能声称送达
-        assert_eq!(
-            forward_open_request(&name, None).unwrap(),
-            ForwardOutcome::Pending
-        );
-        assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
-
-        ready.mark_ready();
-        assert_eq!(
-            forward_open_request(&name, None).unwrap(),
-            ForwardOutcome::Delivered
-        );
-        assert!(requests.recv_timeout(Duration::from_secs(2)).is_ok());
-
-        // 关闭窗口后重新变为「未就绪」，新实例可以接管
-        ready.mark_stopping();
-        assert_eq!(
-            forward_open_request(&name, None).unwrap(),
-            ForwardOutcome::Pending
-        );
-    }
-
-    #[test]
-    fn forward_without_primary_reports_absent() {
-        let name = unique_name("nobody");
-        assert_eq!(
-            forward_open_request(&name, None).unwrap(),
-            ForwardOutcome::Absent
-        );
-    }
-}
+mod tests;

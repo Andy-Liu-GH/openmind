@@ -1,4 +1,4 @@
-﻿; OpenMind 安装包（Inno Setup 6）
+; OpenMind 安装包（Inno Setup 6）
 ; 由 installer/build-installer.ps1 传入 AppVersion 与 SourceDir：
 ;   ISCC.exe /DAppVersion=0.1.0 /DSourceDir=..\target\package\OpenMind-0.1.0 openmind.iss
 ; 未安装 Inno Setup 时脚本只生成便携版 zip，安装包模板保持可用。
@@ -50,7 +50,7 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExe}"; Parameters: "--register-association"; Flags: runhidden; StatusMsg: "注册 .omind 文件关联…"
+Filename: "{app}\{#AppExe}"; Parameters: "--register-association"; Flags: runhidden; StatusMsg: "注册 .omd 文件关联…"
 Filename: "{app}\{#AppExe}"; Description: "运行 {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

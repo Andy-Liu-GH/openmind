@@ -1,0 +1,10 @@
+[package]
+name = "om-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+om-core = { path = "../om-core" }
+om-io = { path = "../om-io" }
+serde_json.workspace = true

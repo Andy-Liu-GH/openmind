@@ -9,9 +9,11 @@ om-core = { path = "../crates/om-core" }
 om-io = { path = "../crates/om-io" }
 om-export = { path = "../crates/om-export" }
 om-platform = { path = "../crates/om-platform" }
+om-mcp = { path = "../crates/om-mcp" }
 om-layout = { path = "../crates/om-layout" }
 om-text = { path = "../crates/om-text" }
 om-render = { path = "../crates/om-render" }
+arboard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
