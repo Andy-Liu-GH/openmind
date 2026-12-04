@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenMind · 离线优先的桌面思维导图</title>
+<meta name="description" content="OpenMind 是离线优先的桌面思维导图：全原生 Rust 实现，单文件 .omd 存盘，11 种布局，导出 PNG/PDF/SVG/Word/Excel/HTML。">
+<meta property="og:title" content="OpenMind · 离线优先的桌面思维导图">
+<meta property="og:description" content="全原生 Rust 实现（winit + wgpu + egui + cosmic-text），单文件 .omd，离线可用。">
+<meta property="og:image" content="images/social-preview.png">
+<style>
+  :root{
+    --ink:#1A2230; --sub:#5B6779; --line:#E3E9F2; --bg:#F6F8FB;
+    --brand:#2F6BD8; --brand-soft:#EAF1FD; --white:#fff;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:var(--white); color:var(--ink);
+    font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+    line-height:1.7; -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--brand); text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1080px; margin:0 auto; padding:0 28px}
+  header{border-bottom:1px solid var(--line); background:rgba(255,255,255,.86); backdrop-filter:saturate(160%) blur(8px); position:sticky; top:0; z-index:9}
+  header .wrap{display:flex; align-items:center; gap:14px; height:62px}
+  .logo{display:flex; align-items:center; gap:10px; font-weight:650; letter-spacing:.2px}
+  .logo i{width:22px; height:22px; border-radius:6px; background:var(--brand); display:inline-block; position:relative}
+  .logo i::after{content:""; position:absolute; inset:6px 6px auto 6px; height:2px; background:#fff; box-shadow:0 5px 0 #fff, 0 10px 0 #fff}
+  .nav{margin-left:auto; display:flex; gap:22px; font-size:14px; color:var(--sub)}
+  .nav a{color:var(--sub)}
+  .hero{padding:74px 0 34px}
+  .hero h1{font-size:52px; line-height:1.15; margin:0 0 16px; letter-spacing:-.5px}
+  .hero p.lead{font-size:18px; color:var(--sub); max-width:640px; margin:0 0 28px}
+  .rule{width:56px; height:4px; border-radius:2px; background:var(--brand); margin:0 0 26px}
+  .actions{display:flex; flex-wrap:wrap; gap:12px; align-items:center}
+  .btn{display:inline-flex; align-items:center; gap:8px; padding:11px 20px; border-radius:10px; font-size:15px; font-weight:600; border:1px solid transparent}
+  .btn.primary{background:var(--brand); color:#fff}
+  .btn.primary:hover{background:#285bb8; text-decoration:none}
+  .btn.ghost{border-color:var(--line); color:var(--ink); background:#fff}
+  .btn.ghost:hover{border-color:#C9D6E8; text-decoration:none}
+  .meta{font-size:13px; color:#8A97A8; margin-top:14px}
+  figure{margin:36px 0 0}
+  figure img{width:100%; border:1px solid var(--line); border-radius:14px; background:var(--bg); display:block}
+  figcaption{font-size:13px; color:#8A97A8; margin-top:10px; text-align:center}
+  section{padding:56px 0; border-top:1px solid var(--line)}
+  h2{font-size:26px; margin:0 0 8px}
+  .sub{color:var(--sub); margin:0 0 28px; font-size:15px}
+  .grid{display:grid; grid-template-columns:repeat(3,1fr); gap:16px}
+  .card{border:1px solid var(--line); border-radius:12px; padding:20px 20px 18px; background:#fff}
+  .card h3{font-size:15px; margin:0 0 6px; letter-spacing:.2px}
+  .card p{margin:0; font-size:14px; color:var(--sub)}
+  .stats{display:grid; grid-template-columns:repeat(4,1fr); gap:16px; margin-top:8px}
+  .stat{border:1px solid var(--line); border-radius:12px; padding:18px 20px}
+  .stat b{display:block; font-size:26px; letter-spacing:-.3px}
+  .stat span{font-size:13px; color:var(--sub)}
+  table{width:100%; border-collapse:collapse; font-size:14px}
+  th,td{text-align:left; padding:12px 14px; border-bottom:1px solid var(--line)}
+  th{font-weight:600; color:var(--sub); font-size:13px; background:#FAFBFD}
+  td code{background:var(--brand-soft); color:#285bb8; padding:2px 6px; border-radius:5px; font-size:13px}
+  .note{font-size:13px; color:#8A97A8; margin-top:14px}
+  footer{border-top:1px solid var(--line); padding:30px 0 46px; color:#8A97A8; font-size:13px}
+  footer .wrap{display:flex; flex-wrap:wrap; gap:18px; align-items:center}
+  footer .right{margin-left:auto; display:flex; gap:18px}
+  @media (max-width:860px){
+    .hero h1{font-size:38px}
+    .grid{grid-template-columns:1fr 1fr}
+    .stats{grid-template-columns:1fr 1fr}
+    .nav{display:none}
+  }
+  @media (max-width:560px){
+    .grid{grid-template-columns:1fr}
+    .hero{padding:48px 0 20px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <span class="logo"><i></i>OpenMind</span>
+    <nav class="nav">
+      <a href="#download">下载</a>
+      <a href="#features">能力</a>
+      <a href="#samples">样例</a>
+      <a href="README.md">文档</a>
+      <a href="https://github.com/Andy-Liu-GH/openmind">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <div class="hero">
+    <div class="rule"></div>
+    <h1>离线优先的<br>桌面思维导图</h1>
+    <p class="lead">全原生 Rust 实现——winit 开窗、wgpu 自绘、egui 做外壳、cosmic-text 排版，字体与渲染器全部内置。文档是单文件 <code>.omd</code>，打开即用，不联网、不依赖浏览器内核。</p>
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/Andy-Liu-GH/openmind/releases/latest/download/OpenMind-0.1.0-setup.exe">下载 Windows 安装包</a>
+      <a class="btn ghost" href="https://github.com/Andy-Liu-GH/openmind/releases/latest/download/OpenMind-0.1.0-portable.zip">便携版 zip</a>
+      <a class="btn ghost" href="https://github.com/Andy-Liu-GH/openmind">查看源码</a>
+    </div>
+    <p class="meta">v0.1.0 · Windows 10/11 x64 · MIT OR Apache-2.0 · 安装包未签名，首次运行 SmartScreen 需选「更多信息 → 仍要运行」</p>
+  </div>
+
+  <figure>
+    <img src="images/preview.png" alt="OpenMind 功能地图">
+    <figcaption>同一份文档的布局骨架，由 OpenMind 自身渲染导出</figcaption>
+  </figure>
+
+  <section id="features">
+    <h2>能力</h2>
+    <p class="sub">从打开到出图的每一步都在本地完成。</p>
+    <div class="grid">
+      <div class="card"><h3>全原生渲染</h3><p>wgpu 自绘节点与连线，cosmic-text 排版，字体内置，不依赖 WebView。</p></div>
+      <div class="card"><h3>单文件存盘</h3><p><code>.omd</code> 是 zip 容器，一个文件带走整份文档，含附件与历史。</p></div>
+      <div class="card"><h3>11 种布局</h3><p>右/左/下/上、逻辑图、组织结构、鱼骨、时间轴，可按分支单独覆盖。</p></div>
+      <div class="card"><h3>多种导出</h3><p>PNG（含长图与 2x/4x）、PDF、SVG、Word、Excel、HTML。</p></div>
+      <div class="card"><h3>本地历史与加密</h3><p>自动保存与恢复、版本回溯，文档可 AES-GCM 加密。</p></div>
+      <div class="card"><h3>MCP 服务端</h3><p>内置 12 个文档读写工具，AI 客户端可直连本机进程。</p></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>52k+</b><span>行 Rust 代码</span></div>
+      <div class="stat"><b>391</b><span>个自动化测试</span></div>
+      <div class="stat"><b>42,823</b><span>节点单文档实测</span></div>
+      <div class="stat"><b>0</b><span>运行期网络请求</span></div>
+    </div>
+  </section>
+
+  <section id="download">
+    <h2>下载安装</h2>
+    <p class="sub">安装包按当前用户装到 <code>%LOCALAPPDATA%\OpenMind</code>，不需要管理员权限；便携版解压即用。</p>
+    <table>
+      <thead><tr><th>方式</th><th>文件</th></tr></thead>
+      <tbody>
+        <tr><td>Windows 安装包</td><td><a href="https://github.com/Andy-Liu-GH/openmind/releases/latest/download/OpenMind-0.1.0-setup.exe">OpenMind-0.1.0-setup.exe</a></td></tr>
+        <tr><td>便携版</td><td><a href="https://github.com/Andy-Liu-GH/openmind/releases/latest/download/OpenMind-0.1.0-portable.zip">OpenMind-0.1.0-portable.zip</a></td></tr>
+        <tr><td>校验和</td><td><a href="https://github.com/Andy-Liu-GH/openmind/releases/latest/download/OpenMind-0.1.0-checksums.txt">OpenMind-0.1.0-checksums.txt</a></td></tr>
+      </tbody>
+    </table>
+    <p class="note">发布包由 GitHub Actions 在 tag 触发时构建，与源码同一提交；全部历史版本见 <a href="https://github.com/Andy-Liu-GH/openmind/releases">Releases</a>。</p>
+  </section>
+
+  <section id="samples">
+    <h2>用真实数据验过</h2>
+    <p class="sub">仓库里放着四份可以直接打开的样例，用来验证规模与布局。</p>
+    <div class="grid">
+      <div class="card"><h3>全国省市县乡</h3><p>42,823 节点四级行政区划，检验大文档与远景渲染。</p></div>
+      <div class="card"><h3>元素周期表</h3><p>497 节点，按族与周期分支配色。</p></div>
+      <div class="card"><h3>世界各国与首都</h3><p>398 节点，按大洲分组。</p></div>
+      <div class="card"><h3>计算机网络</h3><p>145 节点分层知识结构。</p></div>
+    </div>
+    <figure>
+      <img src="images/demo.gif" alt="布局演示：右向、下向、逻辑图、组织结构、鱼骨、时间轴">
+      <figcaption>六种布局轮播：右向 / 下向 / 逻辑图 / 组织结构 / 鱼骨 / 时间轴</figcaption>
+    </figure>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 OpenMind contributors</span>
+    <span>MIT OR Apache-2.0</span>
+    <span class="right">
+      <a href="https://github.com/Andy-Liu-GH/openmind">GitHub</a>
+      <a href="https://github.com/Andy-Liu-GH/openmind/discussions">Discussions</a>
+      <a href="https://github.com/Andy-Liu-GH/openmind/releases">Releases</a>
+    </span>
+  </div>
+</footer>
+
+</body>
+</html>
