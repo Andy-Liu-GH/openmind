@@ -1,0 +1,65 @@
+name: Release
+
+# 推 v* 标签即出发布包；也可以在 Actions 页面手动指定 tag 重跑。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布到哪个 tag（已存在，例如 v0.1.0）'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: 构建并发布（便携版 / 安装包 / 校验和）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: 构建 Release
+        run: cargo build --release -p om-app
+
+      - name: 离屏冒烟（发布前自检）
+        run: ./target/release/om-app.exe --smoke --output-dir target/release-smoke
+
+      - name: 打包（便携版 zip / 安装包 / SHA256 清单）
+        shell: pwsh
+        run: ./installer/build-installer.ps1 -SkipBuild
+
+      - name: 列出产物
+        shell: pwsh
+        run: Get-ChildItem target/package -File | Select-Object Name, Length
+
+      - name: 发布到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: OpenMind ${{ inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            Windows 安装包与便携版，见下方 Assets。
+
+            - `*-setup.exe`：按用户安装到 `%LOCALAPPDATA%\OpenMind`
+            - `*-portable.zip`：解压即用，不写注册表
+            - `*-checksums.txt`：SHA256
+
+            安装包未做代码签名，首次运行 SmartScreen 会提示一次，选「更多信息 → 仍要运行」。
+          files: |
+            target/package/*-portable.zip
+            target/package/*-setup.exe
+            target/package/*-checksums.txt
