@@ -6,6 +6,8 @@
 ![tests](https://img.shields.io/badge/tests-391-2ea44f)
 ![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
+[落地页](https://andy-liu-gh.github.io/openmind/) · [Releases](https://github.com/Andy-Liu-GH/openmind/releases) · [Discussions](https://github.com/Andy-Liu-GH/openmind/discussions) · [English](README.en.md)
+
 **离线优先的桌面思维导图。** 全原生 Rust 实现——winit 开窗、wgpu 自绘、egui 做外壳控件、cosmic-text 排版，字体与渲染器全部内置。文档是单文件 `.omd`（zip 容器），打开即用，不联网、不依赖浏览器内核、不偷偷上传。
 
 ## 下载安装
