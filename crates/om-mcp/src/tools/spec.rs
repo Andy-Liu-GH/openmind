@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 pub(super) fn build() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "openmind_outline",
             "description": "读取 OpenMind 思维导图（.omd / .omind）的大纲树。每个节点带 #id，后续增删改都用它引用。",
@@ -181,5 +181,53 @@ pub(super) fn build() -> Value {
                 "required": ["path", "output_path"]
             }
         }
-    ])
+    ]);
+
+    // MCP 规范的工具注解：告诉宿主这个工具会不会改状态、会不会删数据、
+    // 重复调用是否同效、是否接触外部世界。缺了会被部分目录判为不合规。
+    let read_only = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let write_once = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+    });
+    let write_idempotent = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let destructive = json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+    });
+
+    if let Some(entries) = tools.as_array_mut() {
+        for entry in entries {
+            let annotations = match entry["name"].as_str().unwrap_or_default() {
+                "openmind_outline" | "openmind_search" | "openmind_read_node" | "openmind_info" => {
+                    read_only.clone()
+                }
+                "openmind_create"
+                | "openmind_build_tree"
+                | "openmind_add_node"
+                | "openmind_import" => write_once.clone(),
+                "openmind_update_node" | "openmind_move_node" | "openmind_export" => {
+                    write_idempotent.clone()
+                }
+                "openmind_delete_node" => destructive.clone(),
+                other => unreachable!("未登记的工具: {other}"),
+            };
+            entry["annotations"] = annotations;
+        }
+    }
+    tools
 }

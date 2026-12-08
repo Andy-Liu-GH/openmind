@@ -142,6 +142,27 @@ fn unknown_tool_is_an_error() {
 }
 
 #[test]
+fn tools_declare_mcp_annotations() {
+    let tools = specs().as_array().expect("工具清单是数组");
+    assert_eq!(tools.len(), 12);
+    for tool in tools {
+        let annotations = &tool["annotations"];
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                annotations[key].is_boolean(),
+                "{} 缺注解 {key}",
+                tool["name"]
+            );
+        }
+    }
+}
+
+#[test]
 fn encrypted_document_round_trip() {
     let dir = temp_dir("enc");
     let path = dir.join("e.omd");
